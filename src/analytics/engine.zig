@@ -1,0 +1,169 @@
+const std = @import("std");
+const ng = @import("navgraph.zig");
+const dn = @import("density.zig");
+const at = @import("attribution.zig");
+const Voxel = ng.Voxel;
+const NavGraph = ng.NavGraph;
+const Agent = at.Agent;
+
+test "tick: a settled agent accrues into dest, not transit" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    try g.setTile(.{ .x = 0, .y = 0, .z = 0 }, .open);
+
+    var e = Engine.init(std.testing.allocator, &g, .{});
+    defer e.deinit();
+
+    const here = Voxel{ .x = 0, .y = 0, .z = 0 };
+    const agents = [_]Agent{.{ .id = 1, .pos = here, .goal = null, .path_resolved = false }};
+    try e.tick(&agents, 0);
+
+    try std.testing.expect(e.destAt(here) > 0);
+    try std.testing.expectEqual(@as(f32, 0.0), e.transitAt(here));
+}
+
+test "tick: an off-graph agent is dropped and counted" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    var e = Engine.init(std.testing.allocator, &g, .{});
+    defer e.deinit();
+    const agents = [_]Agent{.{ .id = 1, .pos = .{ .x = 9, .y = 9, .z = 9 }, .goal = null, .path_resolved = false }};
+    try e.tick(&agents, 0);
+    try std.testing.expectEqual(@as(u64, 1), e.dropped_observations);
+}
+
+test "tick: decay runs between ticks (density on idle voxel does not grow without bound)" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    try g.setTile(.{ .x = 0, .y = 0, .z = 0 }, .open);
+    var e = Engine.init(std.testing.allocator, &g, .{});
+    defer e.deinit();
+    const here = Voxel{ .x = 0, .y = 0, .z = 0 };
+    const agents = [_]Agent{.{ .id = 1, .pos = here, .goal = null, .path_resolved = false }};
+
+    var t: i64 = 0;
+    while (t < 100) : (t += 1) try e.tick(&agents, t);
+    const d100 = e.destAt(here);
+    while (t < 200) : (t += 1) try e.tick(&agents, t);
+    const d200 = e.destAt(here);
+    // Scale-invariant convergence: the relative gap between two late samples is
+    // ~0.67% with correct decay but ~50% if decay were broken. Un-normalized
+    // density makes D* large (~15), so an absolute tolerance would false-fail.
+    try std.testing.expectApproxEqRel(d100, d200, 0.02);
+}
+
+test "Engine.snapshot borrows both fields for bulk read" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    try g.setTile(.{ .x = 0, .y = 0, .z = 0 }, .open);
+    var e = Engine.init(std.testing.allocator, &g, .{});
+    defer e.deinit();
+    const here = Voxel{ .x = 0, .y = 0, .z = 0 };
+    const agents = [_]Agent{.{ .id = 1, .pos = here, .goal = null, .path_resolved = false }};
+    try e.tick(&agents, 0);
+    const snap = e.snapshot();
+    try std.testing.expect(snap.dest.get(here) > 0);
+    try std.testing.expectEqual(@as(f32, 0.0), snap.transit.get(here));
+}
+
+pub const Config = struct {
+    lambda: f32 = 0.05,
+    decay_interval: i64 = 1,
+    bandwidth: f32 = 4,
+    stair_penalty: f32 = 2.0,
+    arrival_threshold: f32 = 1,
+    prune_eps: f32 = 1e-3,
+};
+
+fn cmpAgentId(_: void, a: Agent, b: Agent) bool {
+    return a.id < b.id;
+}
+
+pub const Engine = struct {
+    allocator: std.mem.Allocator,
+    graph: *NavGraph,
+    transit: dn.DensityField,
+    dest: dn.DensityField,
+    cfg: Config,
+    last_decay_tick: i64 = 0,
+    has_decayed: bool = false,
+    dropped_observations: u64 = 0,
+
+    pub const Snapshot = struct { transit: *dn.DensityField, dest: *dn.DensityField };
+
+    /// Read contract for downstream consumers (B live feed, C renderer):
+    /// borrow both density fields for bulk read via DensityField.iterator().
+    pub fn snapshot(self: *Engine) Snapshot {
+        return .{ .transit = &self.transit, .dest = &self.dest };
+    }
+
+    pub fn init(allocator: std.mem.Allocator, graph: *NavGraph, cfg: Config) Engine {
+        graph.stair_penalty = cfg.stair_penalty;
+        return .{
+            .allocator = allocator,
+            .graph = graph,
+            .transit = dn.DensityField.init(allocator),
+            .dest = dn.DensityField.init(allocator),
+            .cfg = cfg,
+        };
+    }
+
+    pub fn deinit(self: *Engine) void {
+        self.transit.deinit();
+        self.dest.deinit();
+    }
+
+    pub fn transitAt(self: *Engine, v: Voxel) f32 {
+        return self.transit.get(v);
+    }
+    pub fn destAt(self: *Engine, v: Voxel) f32 {
+        return self.dest.get(v);
+    }
+
+    pub fn tick(self: *Engine, obs: []const Agent, now: i64) !void {
+        // --- Decay phase (research §2.2) ---
+        if (!self.has_decayed) {
+            self.last_decay_tick = now;
+            self.has_decayed = true;
+        } else if (now - self.last_decay_tick >= self.cfg.decay_interval) {
+            var elapsed = now - self.last_decay_tick;
+            if (elapsed < 0) elapsed = 0; // non-monotonic guard
+            const factor = std.math.exp(-self.cfg.lambda * @as(f32, @floatFromInt(elapsed)));
+            self.transit.decay(factor);
+            self.dest.decay(factor);
+            try self.transit.prune(self.cfg.prune_eps);
+            try self.dest.prune(self.cfg.prune_eps);
+            self.last_decay_tick = now;
+        }
+
+        // --- Dedupe by id (last wins), then sort by id ---
+        var dedup = std.AutoHashMap(u32, Agent).init(self.allocator);
+        defer dedup.deinit();
+        for (obs) |a| try dedup.put(a.id, a);
+
+        var list: std.ArrayList(Agent) = .empty;
+        defer list.deinit(self.allocator);
+        var it = dedup.valueIterator();
+        while (it.next()) |a| try list.append(self.allocator, a.*);
+        std.mem.sort(Agent, list.items, {}, cmpAgentId);
+
+        // --- Accumulation phase ---
+        for (list.items) |a| {
+            if (!self.graph.isWalkable(a.pos)) {
+                self.dropped_observations += 1;
+                continue;
+            }
+            const motion = try at.route(self.graph, self.allocator, a, self.cfg.arrival_threshold);
+            const field = switch (motion) {
+                .transit => &self.transit,
+                .sink, .blocked => &self.dest,
+            };
+            const vds = try self.graph.collectWithinRadius(self.allocator, a.pos, self.cfg.bandwidth);
+            defer self.allocator.free(vds);
+            for (vds) |vd| {
+                const w = dn.epanechnikov(vd.dist / self.cfg.bandwidth);
+                if (w > 0) try field.accumulate(vd.voxel, w);
+            }
+        }
+    }
+};

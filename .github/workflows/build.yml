@@ -1,0 +1,57 @@
+name: Build DFPulse
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Setup Zig
+      uses: mlugg/setup-zig@v2
+      with:
+        version: 0.16.0
+
+    # Raylib is fetched and compiled from source by `zig build`
+    # (declared in build.zig.zon); no manual download needed.
+    - name: Build Application
+      run: zig build -Doptimize=ReleaseSafe
+
+    - name: Upload Windows Release Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: DFPulse-Windows
+        path: zig-out/bin/DFPulse.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Setup Zig
+      uses: mlugg/setup-zig@v2
+      with:
+        version: 0.16.0
+
+    # System libs required to compile/link raylib from source on Linux
+    # (OpenGL, X11, ALSA). Raylib itself is built by the Zig package manager.
+    - name: Install OpenGL & X11 Dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxi-dev libxinerama-dev libxcursor-dev libgl1-mesa-dev
+
+    - name: Build Application
+      run: zig build -Doptimize=ReleaseSafe
+
+    - name: Upload Linux Release Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: DFPulse-Linux
+        path: zig-out/bin/DFPulse

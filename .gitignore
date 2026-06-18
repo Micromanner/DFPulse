@@ -1,0 +1,39 @@
+# Zig build
+zig-out/
+.zig-cache/
+zig-cache/
+zig-pkg/
+
+# IDE / editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+*.swp
+*~
+
+# OS cruft
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+
+# Profiler binaries + captures
+tools/tracy/*
+!tools/tracy/README.md
+tools/renderdoc/*
+!tools/renderdoc/README.md
+*.tracy
+profiling/
+
+# Local env
+.env
+
+# Claude
+CLAUDE.md
+docs/
+.claude/
+.mcp.json

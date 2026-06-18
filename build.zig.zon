@@ -1,0 +1,16 @@
+.{
+    .name = .DFPulse,
+    .version = "0.1.0",
+    .fingerprint = 0xe8dc75a66b614fe7,
+    .dependencies = .{
+        .raylib = .{
+            .url = "git+https://github.com/raysan5/raylib#db0870f31ff10f3eed6796c5be3337a0a20d48f5",
+            .hash = "raylib-6.0.0-whq8uBnRLwWK3BOGec6G9gVixKvby_9VjKsBRhl9GOoJ",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
