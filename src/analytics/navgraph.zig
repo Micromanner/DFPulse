@@ -38,10 +38,16 @@ test "TileKind.isWalkable: only solid is impassable" {
 pub const Neighbor = struct { voxel: Voxel, cost: f32 };
 
 fn allowsUp(k: TileKind) bool {
-    return switch (k) { .up_stair, .updown_stair, .ramp => true, else => false };
+    return switch (k) {
+        .up_stair, .updown_stair, .ramp => true,
+        else => false,
+    };
 }
 fn allowsDown(k: TileKind) bool {
-    return switch (k) { .down_stair, .updown_stair, .ramp => true, else => false };
+    return switch (k) {
+        .down_stair, .updown_stair, .ramp => true,
+        else => false,
+    };
 }
 
 pub const VoxelDist = struct { voxel: Voxel, dist: f32 };

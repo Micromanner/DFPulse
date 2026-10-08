@@ -28,9 +28,11 @@ local function ensure_connected()
     end
     last_connect_attempt = now
 
-    -- Attempt connection directly
-    local conn, err = socket.tcp:connect("127.0.0.1", 5005)
-    if not conn then
+    -- Attempt connection with pcall guard against C++ exceptions
+    local ok, conn = pcall(function()
+        return socket.tcp:connect("127.0.0.1", 5005)
+    end)
+    if not ok or not conn then
         return false
     end
 
@@ -47,22 +49,24 @@ local function stream_paths()
 
     -- Get citizens
     local citizens = dfhack.units.getCitizens(true, true)
-    local data_units = {}
+    local body_parts = {}
 
     for _, v in ipairs(citizens) do
-        -- Check race (572 is Dwarf in standard DF)
-        if v.race == 572 and v.pos then
-            table.insert(data_units, {
-                id = v.id,
-                x = v.pos.x,
-                y = v.pos.y,
-                z = v.pos.z,
-                goal = v.path.goal or 0
-            })
+        if v.pos then
+            local goal = (v.path and v.path.goal) or 0
+            if goal < 0 then
+                goal = 0
+            end
+
+            -- Format: <I4 (u32 id), I2 (u16 x), I2 (u16 y), i2 (i16 z), I2 (u16 goal)
+            local ok, packed = pcall(string.pack, "<I4I2I2i2I2", v.id, v.pos.x, v.pos.y, v.pos.z, goal)
+            if ok then
+                table.insert(body_parts, packed)
+            end
         end
     end
 
-    local unit_count = #data_units
+    local unit_count = #body_parts
     if unit_count == 0 then
         return
     end
@@ -74,21 +78,14 @@ local function stream_paths()
         return
     end
 
-    -- Pack all units
-    local body_parts = {}
-    for i = 1, unit_count do
-        local u = data_units[i]
-        local ok, packed = pcall(string.pack, "<I4I2I2I2I2", u.id, u.x, u.y, u.z, u.goal)
-        if ok then
-            table.insert(body_parts, packed)
-        end
-    end
-
     local payload = header .. table.concat(body_parts)
 
     -- Send over socket
-    local sent, err = client:send(payload)
-    if not sent then
+    -- Note: DFHack's plugins.luasocket client:send returns void (nil), not byte count!
+    local send_ok, err = pcall(function()
+        client:send(payload)
+    end)
+    if not send_ok then
         dfhack.printerr("streamPaths: failed to send payload: " .. tostring(err))
         client:close()
         client = nil
@@ -105,8 +102,27 @@ dfhack.onStateChange[GLOBAL_KEY] = function(sc)
     end
 end
 
+local args = {...}
+
 if dfhack_flags.module then
     return
+end
+
+if not dfhack_flags.enable then
+    if #args > 0 then
+        local cmd = string.lower(args[1])
+        if cmd == "enable" or cmd == "start" or cmd == "1" then
+            dfhack_flags.enable = true
+            dfhack_flags.enable_state = true
+        elseif cmd == "disable" or cmd == "stop" or cmd == "0" then
+            dfhack_flags.enable = true
+            dfhack_flags.enable_state = false
+        end
+    else
+        -- If run as plain `streamPaths` in DFHack console, toggle current state
+        dfhack_flags.enable = true
+        dfhack_flags.enable_state = not enabled
+    end
 end
 
 if not dfhack_flags.enable then
@@ -118,10 +134,10 @@ if not dfhack_flags.enable then
 end
 
 if dfhack_flags.enable_state then
-    -- Stream positions every 10 ticks (~100ms)
-    repeatUtil.scheduleEvery(modId .. '_stream', 10, 'ticks', stream_paths)
+    -- Stream positions every 3 ticks (~30ms for 30-33Hz tracking)
+    repeatUtil.scheduleEvery(modId .. '_stream', 3, 'ticks', stream_paths)
     enabled = true
-    dfhack.println("streamPaths started. Streaming to 127.0.0.1:5005 every 10 ticks...")
+    dfhack.println("streamPaths started. Streaming to 127.0.0.1:5005 every 3 ticks...")
 else
     repeatUtil.cancel(modId .. '_stream')
     if client then

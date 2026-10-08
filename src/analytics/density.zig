@@ -10,11 +10,18 @@ pub const DensityField = struct {
     allocator: std.mem.Allocator,
     map: std.AutoHashMap(Voxel, f32),
 
+    prune_buffer: std.ArrayList(Voxel) = .empty,
+
     pub fn init(allocator: std.mem.Allocator) DensityField {
-        return .{ .allocator = allocator, .map = std.AutoHashMap(Voxel, f32).init(allocator) };
+        return .{
+            .allocator = allocator,
+            .map = std.AutoHashMap(Voxel, f32).init(allocator),
+            .prune_buffer = .empty,
+        };
     }
     pub fn deinit(self: *DensityField) void {
         self.map.deinit();
+        self.prune_buffer.deinit(self.allocator);
     }
     pub fn accumulate(self: *DensityField, v: Voxel, w: f32) !void {
         const gop = try self.map.getOrPut(v);
@@ -40,13 +47,12 @@ pub const DensityField = struct {
     }
 
     pub fn prune(self: *DensityField, eps: f32) !void {
-        var to_remove: std.ArrayList(Voxel) = .empty;
-        defer to_remove.deinit(self.allocator);
+        self.prune_buffer.clearRetainingCapacity();
         var it = self.map.iterator();
         while (it.next()) |e| {
-            if (e.value_ptr.* < eps) try to_remove.append(self.allocator, e.key_ptr.*);
+            if (e.value_ptr.* < eps) try self.prune_buffer.append(self.allocator, e.key_ptr.*);
         }
-        for (to_remove.items) |k| _ = self.map.remove(k);
+        for (self.prune_buffer.items) |k| _ = self.map.remove(k);
     }
 };
 

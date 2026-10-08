@@ -32,8 +32,9 @@ profiling/
 # Local env
 .env
 
-# Claude
+# AI / Agents (local only)
 CLAUDE.md
-docs/
+AGENTS.md
+GEMINI.md
 .claude/
 .mcp.json

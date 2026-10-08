@@ -88,6 +88,8 @@ pub const Engine = struct {
     last_decay_tick: i64 = 0,
     has_decayed: bool = false,
     dropped_observations: u64 = 0,
+    dedup: std.AutoHashMap(u32, Agent),
+    agent_list: std.ArrayList(Agent) = .empty,
 
     pub const Snapshot = struct { transit: *dn.DensityField, dest: *dn.DensityField };
 
@@ -105,12 +107,16 @@ pub const Engine = struct {
             .transit = dn.DensityField.init(allocator),
             .dest = dn.DensityField.init(allocator),
             .cfg = cfg,
+            .dedup = std.AutoHashMap(u32, Agent).init(allocator),
+            .agent_list = .empty,
         };
     }
 
     pub fn deinit(self: *Engine) void {
         self.transit.deinit();
         self.dest.deinit();
+        self.dedup.deinit();
+        self.agent_list.deinit(self.allocator);
     }
 
     pub fn transitAt(self: *Engine, v: Voxel) f32 {
@@ -137,18 +143,16 @@ pub const Engine = struct {
         }
 
         // --- Dedupe by id (last wins), then sort by id ---
-        var dedup = std.AutoHashMap(u32, Agent).init(self.allocator);
-        defer dedup.deinit();
-        for (obs) |a| try dedup.put(a.id, a);
+        self.dedup.clearRetainingCapacity();
+        for (obs) |a| try self.dedup.put(a.id, a);
 
-        var list: std.ArrayList(Agent) = .empty;
-        defer list.deinit(self.allocator);
-        var it = dedup.valueIterator();
-        while (it.next()) |a| try list.append(self.allocator, a.*);
-        std.mem.sort(Agent, list.items, {}, cmpAgentId);
+        self.agent_list.clearRetainingCapacity();
+        var it = self.dedup.valueIterator();
+        while (it.next()) |a| try self.agent_list.append(self.allocator, a.*);
+        std.mem.sort(Agent, self.agent_list.items, {}, cmpAgentId);
 
         // --- Accumulation phase ---
-        for (list.items) |a| {
+        for (self.agent_list.items) |a| {
             if (!self.graph.isWalkable(a.pos)) {
                 self.dropped_observations += 1;
                 continue;
