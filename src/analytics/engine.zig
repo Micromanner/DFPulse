@@ -66,6 +66,39 @@ test "Engine.snapshot borrows both fields for bulk read" {
     try std.testing.expectEqual(@as(f32, 0.0), snap.transit.get(here));
 }
 
+test "tick: dynamic parameter tuning updates decay rate and bandwidth" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    var x: i32 = 0;
+    while (x <= 5) : (x += 1) try g.setTile(.{ .x = x, .y = 0, .z = 0 }, .open);
+
+    var e = Engine.init(std.testing.allocator, &g, .{ .lambda = 0.05, .bandwidth = 2.5 });
+    defer e.deinit();
+
+    const here = Voxel{ .x = 0, .y = 0, .z = 0 };
+    const near = Voxel{ .x = 2, .y = 0, .z = 0 };
+    const far = Voxel{ .x = 5, .y = 0, .z = 0 };
+    const agents = [_]Agent{.{ .id = 1, .pos = here, .goal = null, .path_resolved = false }};
+
+    try e.tick(&agents, 0);
+    // At bandwidth = 2.5, near voxel (dist 2) receives density, but far (dist 5) does not
+    try std.testing.expect(e.destAt(near) > 0);
+    try std.testing.expectEqual(@as(f32, 0.0), e.destAt(far));
+
+    // Increase bandwidth dynamically
+    e.setBandwidth(6.0);
+    try e.tick(&agents, 1);
+    // Now far voxel (dist 5) receives density
+    try std.testing.expect(e.destAt(far) > 0);
+
+    // Increase lambda dynamically for fast decay
+    e.setLambda(0.5);
+    const before_decay = e.destAt(here);
+    try e.tick(&[_]Agent{}, 10); // no agents, 9 ticks elapsed
+    const after_decay = e.destAt(here);
+    try std.testing.expect(after_decay < before_decay * 0.1);
+}
+
 pub const Config = struct {
     lambda: f32 = 0.05,
     decay_interval: i64 = 1,
@@ -124,6 +157,14 @@ pub const Engine = struct {
     }
     pub fn destAt(self: *Engine, v: Voxel) f32 {
         return self.dest.get(v);
+    }
+
+    pub fn setLambda(self: *Engine, lambda: f32) void {
+        self.cfg.lambda = lambda;
+    }
+
+    pub fn setBandwidth(self: *Engine, bandwidth: f32) void {
+        self.cfg.bandwidth = bandwidth;
     }
 
     pub fn tick(self: *Engine, obs: []const Agent, now: i64) !void {

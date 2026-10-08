@@ -52,6 +52,7 @@ pub fn build(b: *std.Build) void {
     if (target_os == .windows) {
         // Winsock, for the socket code in src/main.zig (not pulled by raylib).
         exe.root_module.linkSystemLibrary("ws2_32", .{});
+        exe.root_module.linkSystemLibrary("opengl32", .{});
     }
 
     b.installArtifact(exe);

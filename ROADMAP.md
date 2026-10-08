@@ -10,8 +10,8 @@ flowchart TD
     P1["Phase 1: 3D Visualizer & Stream PoC<br/>(COMPLETED)"]
     P2["Phase 2: Academic Analytics Core<br/>(COMPLETED)"]
     P3["Phase 3: Integration & Hardening<br/>(COMPLETED)"]
-    P4["Phase 4: Advanced Density Visualization<br/>(UPCOMING)"]
-    P5["Phase 5: Live Map Topology & Scale<br/>(FUTURE)"]
+    P4["Phase 4: Advanced Density Visualization<br/>(COMPLETED)"]
+    P5["Phase 5: Live Map Topology & Scale<br/>(NEXT)"]
 
     P1 --> P2 --> P3 --> P4 --> P5
 ```
@@ -56,10 +56,14 @@ flowchart TD
 
 ---
 
-## Phase 4: Advanced Density Visualization `[NEXT]`
-- [ ] **Orthogonal Slicing with Vertical Ghosting** (`research.md §4.2`): Single active Z-slice with depth-decayed projection of $Z \pm 1$ to clearly expose vertical stair shafts.
-- [ ] **Direct Volumetric Raymarching / Transfer Function Shader** (`research.md §4.1`): 3D texture binding with non-linear opacity transfer function ($\alpha(D) = 1.0 - e^{-\kappa D}$) to eliminate visual occlusion across 30+ stories.
-- [ ] **Custom Transfer Function Curves**: Interactive UI sliders for sensitivity $\kappa$, decay lambda $\lambda$, and kernel bandwidth $r$.
+## Phase 4: Advanced Density Visualization `[COMPLETED]`
+- [x] **Orthogonal Slicing with Vertical Ghosting** (`research.md §4.2`): Single active Z-slice with depth-decayed projection of $Z \pm 1$ (25% opacity) to clearly expose vertical stair shafts and eliminate cross-floor visual clutter.
+- [x] **Direct Volumetric Raymarching / Transfer Function Shader** (`research.md §4.1`): 3D texture binding with non-linear opacity transfer function ($\alpha(D) = 1.0 - e^{-\kappa D}$) to eliminate visual occlusion across 30+ stories.
+- [x] **Custom Transfer Function Curves**: Interactive UI sliders for sensitivity $\kappa$, decay lambda $\lambda$, and kernel bandwidth $r$ with live transfer curve mini-preview.
+
+---
+
+## Phase 5: Map Geometry & Fort Scale `[NEXT]`
 
 ---
 

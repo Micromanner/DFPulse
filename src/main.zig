@@ -14,28 +14,17 @@ const Agent = attribution.Agent;
 const density = @import("analytics/density.zig");
 const DensityField = density.DensityField;
 
-// Cross-platform C Imports (Raylib + Sockets)
-const rl = @cImport({
-    @cInclude("raylib.h");
-    @cInclude("rlgl.h");
-});
+// Phase 4: Advanced Density Visualization & UI
+const volume_mod = @import("volume_renderer.zig");
+const VolumeRenderer = volume_mod.VolumeRenderer;
+const ui_mod = @import("ui.zig");
+const Slider = ui_mod.Slider;
+const Stepper = ui_mod.Stepper;
 
-const c = @cImport({
-    if (is_windows) {
-        // Disable MinGW _FORTIFY wrappers: their translated wcscat/wcscpy
-        // inline overrides trip a Zig 0.16 translate-c "unused local constant"
-        // bug in non-Debug builds.
-        @cDefine("_FORTIFY_SOURCE", "0");
-        @cInclude("winsock2.h");
-        @cInclude("ws2tcpip.h");
-    } else {
-        @cInclude("sys/socket.h");
-        @cInclude("netinet/in.h");
-        @cInclude("arpa/inet.h");
-        @cInclude("unistd.h");
-        @cInclude("netdb.h");
-    }
-});
+// Cross-platform C Imports (Raylib + Sockets)
+const c_pkg = @import("c.zig");
+const rl = c_pkg.rl;
+const c = c_pkg.net;
 
 // Cross-platform Socket wrappers
 const Socket = if (is_windows) c.SOCKET else c_int;
@@ -128,14 +117,74 @@ const HeatmapMode = enum {
     }
 };
 
+pub const RenderStyle = enum {
+    quads,
+    volumetric,
+
+    pub fn next(self: RenderStyle) RenderStyle {
+        return switch (self) {
+            .quads => .volumetric,
+            .volumetric => .quads,
+        };
+    }
+
+    pub fn label(self: RenderStyle) []const u8 {
+        return switch (self) {
+            .quads => "Batched Quads (Surface)",
+            .volumetric => "Volumetric Raymarch (DVR)",
+        };
+    }
+};
+
+pub const SliceMode = enum {
+    all_levels,
+    sliced,
+
+    pub fn next(self: SliceMode) SliceMode {
+        return switch (self) {
+            .all_levels => .sliced,
+            .sliced => .all_levels,
+        };
+    }
+
+    pub fn label(self: SliceMode) []const u8 {
+        return switch (self) {
+            .all_levels => "ALL LEVELS (3D Stack)",
+            .sliced => "SLICED (Z ± 1 Ghosting)",
+        };
+    }
+};
+
+pub const ProjectionMode = enum {
+    perspective,
+    orthographic,
+
+    pub fn next(self: ProjectionMode) ProjectionMode {
+        return switch (self) {
+            .perspective => .orthographic,
+            .orthographic => .perspective,
+        };
+    }
+
+    pub fn label(self: ProjectionMode) []const u8 {
+        return switch (self) {
+            .perspective => "3D Perspective",
+            .orthographic => "2D Orthographic (Top-Down)",
+        };
+    }
+};
+
 const BoundsInfo = struct {
     min_x: f32 = 99999.0,
     max_x: f32 = -99999.0,
     min_y: f32 = 99999.0,
     max_y: f32 = -99999.0,
+    min_z: i32 = 99999,
+    max_z: i32 = -99999,
     z_levels: [64]i32 = undefined,
     z_count: usize = 0,
     has_dwarfs: bool = false,
+    has_nodes: bool = false,
 };
 
 const Mutex = if (is_windows) struct {
@@ -171,6 +220,12 @@ const AppState = struct {
     engine: Engine,
     mutex: Mutex,
     heatmap_mode: HeatmapMode,
+    render_style: RenderStyle,
+    slice_mode: SliceMode,
+    projection_mode: ProjectionMode,
+    active_z: i32,
+    auto_track_z: bool,
+    transfer_kappa: f32, // Sensitivity threshold for transfer function: alpha(D) = 1.0 - exp(-kappa * D)
     show_trails: bool,
     z_spacing: f32, // Vertical scale factor
     camera_auto_center: bool,
@@ -198,6 +253,12 @@ const AppState = struct {
             }),
             .mutex = .{},
             .heatmap_mode = .combined,
+            .render_style = .quads,
+            .slice_mode = .all_levels,
+            .projection_mode = .perspective,
+            .active_z = 0,
+            .auto_track_z = true,
+            .transfer_kappa = 1.5,
             .show_trails = true,
             .z_spacing = 6.0,
             .camera_auto_center = true,
@@ -514,6 +575,10 @@ pub fn main() !void {
 
     rl.SetTargetFPS(60);
 
+    // Initialize Direct Volume Rendering (DVR) 3D Texture & Raymarching subsystem
+    var volume_renderer = try VolumeRenderer.init(allocator);
+    defer volume_renderer.deinit();
+
     // Initialize 3D Camera
     var camera = rl.Camera3D{
         .position = .{ .x = 100.0, .y = 80.0, .z = 100.0 },
@@ -527,8 +592,13 @@ pub fn main() !void {
     var pitch: f32 = 0.6; // angle from ground
     var distance: f32 = 120.0;
 
+    // Temporary variables for UI sliders bound to state
+    var lambda_val: f32 = state.engine.cfg.lambda;
+    var bandwidth_val: f32 = state.engine.cfg.bandwidth;
+
     while (!rl.WindowShouldClose()) {
         const dt = rl.GetFrameTime();
+        const cur_w = rl.GetScreenWidth();
 
         // --- Update Dwarves ---
         {
@@ -540,39 +610,74 @@ pub fn main() !void {
             state.mutex.unlock();
         }
 
-        // Custom camera controls
+        // Determine if mouse is hovering over interactive UI panels
+        const mouse_pos = rl.GetMousePosition();
+        const is_mouse_down = rl.IsMouseButtonDown(rl.MOUSE_BUTTON_LEFT);
+        const is_mouse_clicked = rl.IsMouseButtonPressed(rl.MOUSE_BUTTON_LEFT);
+
+        const ui_rec_main = rl.Rectangle{ .x = 10, .y = 10, .width = 410, .height = 185 };
+        const ui_rec_tuning = rl.Rectangle{ .x = 10, .y = 205, .width = 410, .height = 250 };
+        const ui_rec_controls = rl.Rectangle{ .x = 10, .y = 465, .width = 410, .height = 190 };
+        const ui_rec_legend = rl.Rectangle{ .x = @as(f32, @floatFromInt(cur_w)) - 270, .y = 10, .width = 260, .height = 230 };
+
+        const is_mouse_over_ui = rl.CheckCollisionPointRec(mouse_pos, ui_rec_main) or
+            rl.CheckCollisionPointRec(mouse_pos, ui_rec_tuning) or
+            rl.CheckCollisionPointRec(mouse_pos, ui_rec_controls) or
+            rl.CheckCollisionPointRec(mouse_pos, ui_rec_legend);
+
+        // Custom camera controls (only active when not interacting with UI)
         const mouse_delta = rl.GetMouseDelta();
 
-        // 1. Rotate (Left Click + Drag)
-        if (rl.IsMouseButtonDown(rl.MOUSE_BUTTON_LEFT)) {
-            yaw -= mouse_delta.x * 0.005;
-            pitch += mouse_delta.y * 0.005;
-            pitch = std.math.clamp(pitch, 0.05, std.math.pi / 2.0 - 0.05);
+        if (!is_mouse_over_ui) {
+            // 1. Rotate (Left Click + Drag) — only in 3D Perspective mode
+            if (rl.IsMouseButtonDown(rl.MOUSE_BUTTON_LEFT) and state.projection_mode == .perspective) {
+                yaw -= mouse_delta.x * 0.005;
+                pitch += mouse_delta.y * 0.005;
+                pitch = std.math.clamp(pitch, 0.05, std.math.pi / 2.0 - 0.05);
+            }
+
+            // 2. Pan (Right Click + Drag)
+            if (rl.IsMouseButtonDown(rl.MOUSE_BUTTON_RIGHT)) {
+                state.camera_auto_center = false; // Disable auto-center when manually panning
+
+                if (state.projection_mode == .orthographic) {
+                    const pan_speed = camera.fovy * 0.0015;
+                    camera.target.x += -mouse_delta.x * pan_speed;
+                    camera.target.z += -mouse_delta.y * pan_speed;
+                } else {
+                    const forward = vec3Norm(vec3Sub(camera.target, camera.position));
+                    const right = vec3Norm(vec3Cross(forward, camera.up));
+                    const up = vec3Cross(right, forward);
+
+                    const pan_speed = distance * 0.001;
+                    camera.target = vec3Add(camera.target, vec3Scale(right, -mouse_delta.x * pan_speed));
+                    camera.target = vec3Add(camera.target, vec3Scale(up, mouse_delta.y * pan_speed));
+                }
+            }
+
+            // 3. Zoom (Mouse Wheel)
+            const wheel = rl.GetMouseWheelMove();
+            if (wheel != 0) {
+                if (state.projection_mode == .orthographic) {
+                    camera.fovy = std.math.clamp(camera.fovy - wheel * 4.0, 5.0, 300.0);
+                } else {
+                    distance -= wheel * 5.0;
+                    distance = std.math.clamp(distance, 10.0, 500.0);
+                }
+            }
         }
 
-        // 2. Pan (Right Click + Drag)
-        if (rl.IsMouseButtonDown(rl.MOUSE_BUTTON_RIGHT)) {
-            state.camera_auto_center = false; // Disable auto-center when manually panning
+        // 4. Update camera position and projection
+        if (state.projection_mode == .orthographic) {
+            camera.projection = rl.CAMERA_ORTHOGRAPHIC;
+            camera.up = .{ .x = 0.0, .y = 0.0, .z = -1.0 }; // Looking down: -Z is up on screen
+            camera.position.x = camera.target.x;
+            camera.position.y = camera.target.y + 150.0;
+            camera.position.z = camera.target.z;
+        } else {
+            camera.projection = rl.CAMERA_PERSPECTIVE;
+            camera.up = .{ .x = 0.0, .y = 1.0, .z = 0.0 };
 
-            const forward = vec3Norm(vec3Sub(camera.target, camera.position));
-            const right = vec3Norm(vec3Cross(forward, camera.up));
-            const up = vec3Cross(right, forward);
-
-            // Move target based on drag delta
-            const pan_speed = distance * 0.001; // Scale panning speed by zoom distance
-            camera.target = vec3Add(camera.target, vec3Scale(right, -mouse_delta.x * pan_speed));
-            camera.target = vec3Add(camera.target, vec3Scale(up, mouse_delta.y * pan_speed));
-        }
-
-        // 3. Zoom (Mouse Wheel)
-        const wheel = rl.GetMouseWheelMove();
-        if (wheel != 0) {
-            distance -= wheel * 5.0;
-            distance = std.math.clamp(distance, 10.0, 500.0);
-        }
-
-        // 4. Update camera position from target, yaw, pitch, distance
-        {
             const cos_pitch = @cos(pitch);
             const sin_pitch = @sin(pitch);
             const cos_yaw = @cos(yaw);
@@ -583,25 +688,75 @@ pub fn main() !void {
             camera.position.z = camera.target.z + distance * cos_pitch * cos_yaw;
         }
 
-        // Z-spacing controls
-        if (rl.IsKeyDown(rl.KEY_KP_ADD) or rl.IsKeyDown(rl.KEY_RIGHT_BRACKET)) {
-            state.z_spacing += 0.1;
-        }
-        if (rl.IsKeyDown(rl.KEY_KP_SUBTRACT) or rl.IsKeyDown(rl.KEY_LEFT_BRACKET)) {
-            state.z_spacing = @max(1.0, state.z_spacing - 0.1);
-        }
-
-        // Toggles
+        // Keyboard hotkeys for toggles and adjustments
         if (rl.IsKeyPressed(rl.KEY_H)) {
             state.mutex.lock();
             state.heatmap_mode = state.heatmap_mode.next();
             state.mutex.unlock();
         }
+        if (rl.IsKeyPressed(rl.KEY_R)) state.render_style = state.render_style.next();
+        if (rl.IsKeyPressed(rl.KEY_V)) state.slice_mode = state.slice_mode.next();
+        if (rl.IsKeyPressed(rl.KEY_P)) state.projection_mode = state.projection_mode.next();
         if (rl.IsKeyPressed(rl.KEY_T)) state.show_trails = !state.show_trails;
         if (rl.IsKeyPressed(rl.KEY_C)) state.camera_auto_center = !state.camera_auto_center;
 
+        // Active Z-slice stepping
+        if (rl.IsKeyPressed(rl.KEY_PAGE_UP) or rl.IsKeyPressed(rl.KEY_UP)) {
+            state.active_z += 1;
+            state.auto_track_z = false;
+        }
+        if (rl.IsKeyPressed(rl.KEY_PAGE_DOWN) or rl.IsKeyPressed(rl.KEY_DOWN)) {
+            state.active_z -= 1;
+            state.auto_track_z = false;
+        }
+        if (rl.IsKeyPressed(rl.KEY_F)) {
+            state.auto_track_z = true;
+        }
+
+        // Sensitivity tuning
+        if (rl.IsKeyPressed(rl.KEY_ONE)) state.transfer_kappa = @max(0.1, state.transfer_kappa - 0.2);
+        if (rl.IsKeyPressed(rl.KEY_TWO)) state.transfer_kappa = @min(5.0, state.transfer_kappa + 0.2);
+
+        // Decay tuning
+        if (rl.IsKeyPressed(rl.KEY_THREE)) {
+            lambda_val = @max(0.005, lambda_val - 0.005);
+            state.mutex.lock();
+            state.engine.setLambda(lambda_val);
+            state.mutex.unlock();
+        }
+        if (rl.IsKeyPressed(rl.KEY_FOUR)) {
+            lambda_val = @min(0.20, lambda_val + 0.005);
+            state.mutex.lock();
+            state.engine.setLambda(lambda_val);
+            state.mutex.unlock();
+        }
+
+        // Bandwidth tuning
+        if (rl.IsKeyPressed(rl.KEY_FIVE)) {
+            bandwidth_val = @max(1.0, bandwidth_val - 0.5);
+            state.mutex.lock();
+            state.engine.setBandwidth(bandwidth_val);
+            state.mutex.unlock();
+        }
+        if (rl.IsKeyPressed(rl.KEY_SIX)) {
+            bandwidth_val = @min(8.0, bandwidth_val + 0.5);
+            state.mutex.lock();
+            state.engine.setBandwidth(bandwidth_val);
+            state.mutex.unlock();
+        }
+
+        // Z-spacing controls
+        if (rl.IsKeyDown(rl.KEY_KP_ADD) or rl.IsKeyDown(rl.KEY_RIGHT_BRACKET)) {
+            state.z_spacing = @min(15.0, state.z_spacing + 0.1);
+        }
+        if (rl.IsKeyDown(rl.KEY_KP_SUBTRACT) or rl.IsKeyDown(rl.KEY_LEFT_BRACKET)) {
+            state.z_spacing = @max(1.0, state.z_spacing - 0.1);
+        }
+
         // Compute bounds and Z-levels once per frame without heap allocations (AGENTS.md Rule 3)
         var bounds = BoundsInfo{};
+        var sum_dwarf_z: f32 = 0;
+        var dwarf_count: f32 = 0;
         {
             state.mutex.lock();
             var it_bounds = state.dwarfs.valueIterator();
@@ -613,6 +768,11 @@ pub fn main() !void {
                 if (d.current_pos.y > bounds.max_y) bounds.max_y = d.current_pos.y;
 
                 const dz: i32 = @intFromFloat(d.current_pos.z);
+                if (dz < bounds.min_z) bounds.min_z = dz;
+                if (dz > bounds.max_z) bounds.max_z = dz;
+                sum_dwarf_z += d.current_pos.z;
+                dwarf_count += 1.0;
+
                 var exists = false;
                 for (bounds.z_levels[0..bounds.z_count]) |lvl| {
                     if (lvl == dz) {
@@ -625,7 +785,52 @@ pub fn main() !void {
                     bounds.z_count += 1;
                 }
             }
+
+            // Also sample density nodes to ensure valid bounds even before dwarves move
+            const snap = state.engine.snapshot();
+            var t_it_b = snap.transit.iterator();
+            while (t_it_b.next()) |entry| {
+                bounds.has_nodes = true;
+                const v = entry.key_ptr.*;
+                const fx: f32 = @floatFromInt(v.x);
+                const fy: f32 = @floatFromInt(v.y);
+                if (fx < bounds.min_x) bounds.min_x = fx;
+                if (fx > bounds.max_x) bounds.max_x = fx;
+                if (fy < bounds.min_y) bounds.min_y = fy;
+                if (fy > bounds.max_y) bounds.max_y = fy;
+                if (v.z < bounds.min_z) bounds.min_z = v.z;
+                if (v.z > bounds.max_z) bounds.max_z = v.z;
+            }
+            var d_it_b = snap.dest.iterator();
+            while (d_it_b.next()) |entry| {
+                bounds.has_nodes = true;
+                const v = entry.key_ptr.*;
+                const fx: f32 = @floatFromInt(v.x);
+                const fy: f32 = @floatFromInt(v.y);
+                if (fx < bounds.min_x) bounds.min_x = fx;
+                if (fx > bounds.max_x) bounds.max_x = fx;
+                if (fy < bounds.min_y) bounds.min_y = fy;
+                if (fy > bounds.max_y) bounds.max_y = fy;
+                if (v.z < bounds.min_z) bounds.min_z = v.z;
+                if (v.z > bounds.max_z) bounds.max_z = v.z;
+            }
+
             state.mutex.unlock();
+        }
+
+        // Clamp fallback bounds if no data received yet
+        if (bounds.min_x > bounds.max_x) {
+            bounds.min_x = 0;
+            bounds.max_x = 40;
+            bounds.min_y = 0;
+            bounds.max_y = 40;
+            bounds.min_z = 0;
+            bounds.max_z = 0;
+        }
+
+        // Auto-track active Z to dominant dwarf floor if enabled
+        if (state.auto_track_z and dwarf_count > 0.0) {
+            state.active_z = @intFromFloat(@round(sum_dwarf_z / dwarf_count));
         }
 
         // Auto-center camera logic
@@ -648,10 +853,16 @@ pub fn main() !void {
             if (count > 0.0) {
                 const avg_x = sum_x / count;
                 const avg_y = sum_y / count;
-                const avg_z = sum_z / count;
+                const target_z_floor: f32 = if (state.slice_mode == .sliced)
+                    @as(f32, @floatFromInt(state.active_z))
+                else
+                    sum_z / count;
 
-                // Target centers on the average dwarf position with smooth delta lerp
-                const target_dest = rl.Vector3{ .x = avg_x, .y = avg_z * state.z_spacing, .z = avg_y };
+                const target_dest = rl.Vector3{
+                    .x = avg_x,
+                    .y = target_z_floor * state.z_spacing,
+                    .z = avg_y,
+                };
                 const blend = std.math.clamp(1.0 - std.math.exp(-3.0 * dt), 0.0, 1.0);
                 camera.target.x += (target_dest.x - camera.target.x) * blend;
                 camera.target.y += (target_dest.y - camera.target.y) * blend;
@@ -659,84 +870,186 @@ pub fn main() !void {
             }
         }
 
-        // --- Render ---
+        // --- Render Frame ---
         rl.BeginDrawing();
         defer rl.EndDrawing();
 
-        rl.ClearBackground(rl.Color{ .r = 12, .g = 12, .b = 18, .a = 255 }); // Ultra-dark mode
+        rl.ClearBackground(rl.Color{ .r = 10, .g = 10, .b = 16, .a = 255 }); // Ultra-dark mode
 
         rl.BeginMode3D(camera);
         {
-            // Draw faint reference grid per Z-level
+            // Draw reference grids
             if (bounds.min_x < bounds.max_x and bounds.min_y < bounds.max_y) {
-                const pad_min_x = bounds.min_x - 5.0;
-                const pad_max_x = bounds.max_x + 5.0;
-                const pad_min_y = bounds.min_y - 5.0;
-                const pad_max_y = bounds.max_y + 5.0;
+                const pad_min_x = bounds.min_x - 4.0;
+                const pad_max_x = bounds.max_x + 4.0;
+                const pad_min_y = bounds.min_y - 4.0;
+                const pad_max_y = bounds.max_y + 4.0;
 
                 const center_x = (pad_min_x + pad_max_x) / 2.0;
                 const center_y = (pad_min_y + pad_max_y) / 2.0;
                 const size_x = pad_max_x - pad_min_x;
                 const size_y = pad_max_y - pad_min_y;
 
-                for (bounds.z_levels[0..bounds.z_count]) |z| {
-                    const zy = @as(f32, @floatFromInt(z)) * state.z_spacing;
-                    rl.DrawCubeWires(.{ .x = center_x, .y = zy, .z = center_y }, size_x, 0.05, size_y, rl.Color{ .r = 40, .g = 40, .b = 60, .a = 100 });
+                if (state.slice_mode == .all_levels) {
+                    for (bounds.z_levels[0..bounds.z_count]) |z| {
+                        const zy = @as(f32, @floatFromInt(z)) * state.z_spacing;
+                        rl.DrawCubeWires(.{ .x = center_x, .y = zy, .z = center_y }, size_x, 0.05, size_y, rl.Color{ .r = 35, .g = 35, .b = 55, .a = 80 });
+                    }
+                } else {
+                    // Sliced mode: draw highlighted active Z grid and ghosted Z +/- 1 grids
+                    const zy_act = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing;
+                    rl.DrawCubeWires(.{ .x = center_x, .y = zy_act, .z = center_y }, size_x, 0.05, size_y, rl.Color{ .r = 60, .g = 90, .b = 140, .a = 160 });
+
+                    const zy_below = @as(f32, @floatFromInt(state.active_z - 1)) * state.z_spacing;
+                    rl.DrawCubeWires(.{ .x = center_x, .y = zy_below, .z = center_y }, size_x, 0.05, size_y, rl.Color{ .r = 30, .g = 30, .b = 50, .a = 40 });
+
+                    const zy_above = @as(f32, @floatFromInt(state.active_z + 1)) * state.z_spacing;
+                    rl.DrawCubeWires(.{ .x = center_x, .y = zy_above, .z = center_y }, size_x, 0.05, size_y, rl.Color{ .r = 30, .g = 30, .b = 50, .a = 40 });
                 }
             }
 
             state.mutex.lock();
 
-            // 1. Draw 3D-KDE Density Heatmaps (research.md §3)
+            // 1. Draw 3D-KDE Density Heatmaps
             if (state.heatmap_mode != .off) {
                 const snap = state.engine.snapshot();
 
-                // Transit Hotspots (Orange / Amber)
-                if (state.heatmap_mode == .combined or state.heatmap_mode == .transit) {
-                    rl.rlBegin(rl.RL_QUADS);
-                    var t_it = snap.transit.iterator();
-                    while (t_it.next()) |entry| {
-                        const d_val = entry.value_ptr.*;
-                        if (d_val >= 0.05) {
-                            const alpha_f = 1.0 - std.math.exp(-1.5 * d_val);
-                            const alpha: u8 = @intFromFloat(std.math.clamp(alpha_f * 200.0 + 40.0, 40.0, 240.0));
-                            const v = entry.key_ptr.*;
-                            const px = @as(f32, @floatFromInt(v.x));
-                            const py = @as(f32, @floatFromInt(v.z)) * state.z_spacing;
-                            const pz = @as(f32, @floatFromInt(v.y));
+                if (state.render_style == .volumetric and volume_renderer.isAvailable()) {
+                    // --- DIRECT VOLUME RENDERING (DVR Raymarching Shader) ---
+                    volume_renderer.update(
+                        snap.transit,
+                        snap.dest,
+                        state.navgraph,
+                        bounds.min_x,
+                        bounds.max_x,
+                        bounds.min_y,
+                        bounds.max_y,
+                        bounds.min_z,
+                        bounds.max_z,
+                        state.z_spacing,
+                    );
 
-                            rl.rlColor4ub(255, 110, 20, alpha);
-                            rl.rlVertex3f(px - 0.475, py, pz - 0.475);
-                            rl.rlVertex3f(px - 0.475, py, pz + 0.475);
-                            rl.rlVertex3f(px + 0.475, py, pz + 0.475);
-                            rl.rlVertex3f(px + 0.475, py, pz - 0.475);
+                    volume_renderer.draw(
+                        camera,
+                        state.transfer_kappa,
+                        @intFromEnum(state.heatmap_mode),
+                        if (state.slice_mode == .sliced) 1 else 0,
+                        @floatFromInt(state.active_z),
+                        state.z_spacing,
+                    );
+                } else {
+                    // --- BATCHED QUADS WITH CUSTOM TRANSFER CURVE & VERTICAL GHOSTING ---
+                    // Transit Hotspots (Orange / Amber)
+                    if (state.heatmap_mode == .combined or state.heatmap_mode == .transit) {
+                        rl.rlBegin(rl.RL_QUADS);
+                        var t_it = snap.transit.iterator();
+                        while (t_it.next()) |entry| {
+                            const d_val = entry.value_ptr.*;
+                            if (d_val >= 0.02) {
+                                const v = entry.key_ptr.*;
+                                var slice_factor: f32 = 1.0;
+                                var py = @as(f32, @floatFromInt(v.z)) * state.z_spacing;
+
+                                if (state.slice_mode == .sliced) {
+                                    const dz = @abs(v.z - state.active_z);
+                                    if (dz == 0) {
+                                        slice_factor = 1.0;
+                                    } else if (dz == 1) {
+                                        slice_factor = 0.25; // 25% depth-decayed vertical ghosting (research.md §4.2)
+                                        if (state.projection_mode == .orthographic) {
+                                            const z_off: f32 = if (v.z < state.active_z) -0.04 else 0.04;
+                                            py = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing + z_off;
+                                        }
+                                    } else {
+                                        continue;
+                                    }
+                                }
+
+                                const alpha_f = (1.0 - std.math.exp(-state.transfer_kappa * d_val)) * slice_factor;
+                                const alpha: u8 = @intFromFloat(std.math.clamp(alpha_f * 210.0 + 30.0 * slice_factor, 10.0, 240.0));
+                                const px = @as(f32, @floatFromInt(v.x));
+                                const pz = @as(f32, @floatFromInt(v.y));
+
+                                rl.rlColor4ub(255, 110, 20, alpha);
+                                rl.rlVertex3f(px - 0.475, py, pz - 0.475);
+                                rl.rlVertex3f(px - 0.475, py, pz + 0.475);
+                                rl.rlVertex3f(px + 0.475, py, pz + 0.475);
+                                rl.rlVertex3f(px + 0.475, py, pz - 0.475);
+                            }
                         }
+                        rl.rlEnd();
                     }
-                    rl.rlEnd();
+
+                    // Destination Sinks (Cyan / Electric Blue)
+                    if (state.heatmap_mode == .combined or state.heatmap_mode == .destination) {
+                        rl.rlBegin(rl.RL_QUADS);
+                        var d_it = snap.dest.iterator();
+                        while (d_it.next()) |entry| {
+                            const d_val = entry.value_ptr.*;
+                            if (d_val >= 0.02) {
+                                const v = entry.key_ptr.*;
+                                var slice_factor: f32 = 1.0;
+                                var py = @as(f32, @floatFromInt(v.z)) * state.z_spacing + 0.02;
+
+                                if (state.slice_mode == .sliced) {
+                                    const dz = @abs(v.z - state.active_z);
+                                    if (dz == 0) {
+                                        slice_factor = 1.0;
+                                    } else if (dz == 1) {
+                                        slice_factor = 0.25; // 25% depth-decayed vertical ghosting
+                                        if (state.projection_mode == .orthographic) {
+                                            const z_off: f32 = if (v.z < state.active_z) -0.03 else 0.05;
+                                            py = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing + z_off;
+                                        }
+                                    } else {
+                                        continue;
+                                    }
+                                }
+
+                                const alpha_f = (1.0 - std.math.exp(-state.transfer_kappa * d_val)) * slice_factor;
+                                const alpha: u8 = @intFromFloat(std.math.clamp(alpha_f * 210.0 + 30.0 * slice_factor, 10.0, 240.0));
+                                const px = @as(f32, @floatFromInt(v.x));
+                                const pz = @as(f32, @floatFromInt(v.y));
+
+                                rl.rlColor4ub(20, 220, 255, alpha);
+                                rl.rlVertex3f(px - 0.475, py, pz - 0.475);
+                                rl.rlVertex3f(px - 0.475, py, pz + 0.475);
+                                rl.rlVertex3f(px + 0.475, py, pz + 0.475);
+                                rl.rlVertex3f(px + 0.475, py, pz - 0.475);
+                            }
+                        }
+                        rl.rlEnd();
+                    }
                 }
+            }
 
-                // Destination Sinks (Cyan / Electric Blue)
-                if (state.heatmap_mode == .combined or state.heatmap_mode == .destination) {
-                    rl.rlBegin(rl.RL_QUADS);
-                    var d_it = snap.dest.iterator();
-                    while (d_it.next()) |entry| {
-                        const d_val = entry.value_ptr.*;
-                        if (d_val >= 0.05) {
-                            const alpha_f = 1.0 - std.math.exp(-1.5 * d_val);
-                            const alpha: u8 = @intFromFloat(std.math.clamp(alpha_f * 200.0 + 40.0, 40.0, 240.0));
-                            const v = entry.key_ptr.*;
-                            const px = @as(f32, @floatFromInt(v.x));
-                            const py = @as(f32, @floatFromInt(v.z)) * state.z_spacing + 0.02;
-                            const pz = @as(f32, @floatFromInt(v.y));
+            // Highlight Staircase Shafts in Sliced mode (research.md §4.2)
+            if (state.slice_mode == .sliced) {
+                var it_tiles = state.navgraph.tiles.iterator();
+                while (it_tiles.next()) |entry| {
+                    const v = entry.key_ptr.*;
+                    const t = entry.value_ptr.*;
+                    if ((t == .updown_stair or t == .ramp) and v.z == state.active_z) {
+                        const px = @as(f32, @floatFromInt(v.x));
+                        const pz = @as(f32, @floatFromInt(v.y));
+                        const y_mid = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing;
 
-                            rl.rlColor4ub(20, 220, 255, alpha);
-                            rl.rlVertex3f(px - 0.475, py, pz - 0.475);
-                            rl.rlVertex3f(px - 0.475, py, pz + 0.475);
-                            rl.rlVertex3f(px + 0.475, py, pz + 0.475);
-                            rl.rlVertex3f(px + 0.475, py, pz - 0.475);
+                        if (state.projection_mode == .perspective) {
+                            const y_low = @as(f32, @floatFromInt(state.active_z - 1)) * state.z_spacing;
+                            const y_high = @as(f32, @floatFromInt(state.active_z + 1)) * state.z_spacing;
+                            // Vertical luminous shaft column
+                            rl.DrawLine3D(
+                                .{ .x = px, .y = y_low, .z = pz },
+                                .{ .x = px, .y = y_high, .z = pz },
+                                rl.Color{ .r = 255, .g = 215, .b = 0, .a = 180 },
+                            );
+                            rl.DrawCubeWires(.{ .x = px, .y = y_mid, .z = pz }, 0.6, 0.1, 0.6, rl.GOLD);
+                        } else {
+                            // Top-down Ortho view: draw distinctive stair concentric ring
+                            rl.DrawCubeWires(.{ .x = px, .y = y_mid, .z = pz }, 0.8, 0.05, 0.8, rl.GOLD);
+                            rl.DrawCubeWires(.{ .x = px, .y = y_mid, .z = pz }, 0.4, 0.05, 0.4, rl.YELLOW);
                         }
                     }
-                    rl.rlEnd();
                 }
             }
 
@@ -745,6 +1058,11 @@ pub fn main() !void {
                 rl.rlBegin(rl.RL_LINES);
                 var it = state.dwarfs.valueIterator();
                 while (it.next()) |d| {
+                    if (state.slice_mode == .sliced) {
+                        const dz = @abs(@as(i32, @intFromFloat(d.current_pos.z)) - state.active_z);
+                        if (dz > 1) continue;
+                    }
+
                     if (d.trail_count > 1) {
                         const color = getGoalColor(d.goal);
                         const idx = d.trail_index;
@@ -755,10 +1073,25 @@ pub fn main() !void {
                             const p1 = d.trail[t1_idx];
                             const p2 = d.trail[t2_idx];
 
-                            const p1_3d = rl.Vector3{ .x = p1.x, .y = p1.z * state.z_spacing, .z = p1.y };
-                            const p2_3d = rl.Vector3{ .x = p2.x, .y = p2.z * state.z_spacing, .z = p2.y };
+                            var y1 = p1.z * state.z_spacing;
+                            var y2 = p2.z * state.z_spacing;
+                            var ghost_scale: f32 = 1.0;
 
-                            const alpha = @as(u8, @intCast((step * 200) / d.trail_count));
+                            if (state.slice_mode == .sliced) {
+                                const dz1 = @abs(@as(i32, @intFromFloat(p1.z)) - state.active_z);
+                                if (dz1 == 1) ghost_scale = 0.25;
+                                if (state.projection_mode == .orthographic) {
+                                    y1 = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing;
+                                    y2 = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing;
+                                }
+                            }
+
+                            const p1_3d = rl.Vector3{ .x = p1.x, .y = y1, .z = p1.y };
+                            const p2_3d = rl.Vector3{ .x = p2.x, .y = y2, .z = p2.y };
+
+                            const raw_alpha = @as(f32, @floatFromInt((step * 200) / d.trail_count)) * ghost_scale;
+                            const alpha: u8 = @intFromFloat(std.math.clamp(raw_alpha, 0.0, 255.0));
+
                             rl.rlColor4ub(color.r, color.g, color.b, alpha);
                             rl.rlVertex3f(p1_3d.x, p1_3d.y, p1_3d.z);
                             rl.rlVertex3f(p2_3d.x, p2_3d.y, p2_3d.z);
@@ -768,17 +1101,42 @@ pub fn main() !void {
                 rl.rlEnd();
             }
 
-            // 3. Draw Dwarfs (in 3D) - Fast stylized voxel cubes
+            // 3. Draw Dwarfs (in 3D) - Fast stylized voxel cubes with vertical ghosting support
             var it = state.dwarfs.valueIterator();
             while (it.next()) |d| {
+                const dz: i32 = @intFromFloat(d.current_pos.z);
+                var is_ghost = false;
+
+                if (state.slice_mode == .sliced) {
+                    const diff = @abs(dz - state.active_z);
+                    if (diff == 0) {
+                        is_ghost = false;
+                    } else if (diff == 1) {
+                        is_ghost = true; // Ghosted dwarf on adjacent floor
+                    } else {
+                        continue; // Culled outside slice window
+                    }
+                }
+
+                var dy = d.current_pos.z * state.z_spacing + 0.25;
+                if (state.slice_mode == .sliced and state.projection_mode == .orthographic and is_ghost) {
+                    dy = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing + 0.15;
+                }
+
                 const pos = rl.Vector3{
                     .x = d.current_pos.x,
-                    .y = d.current_pos.z * state.z_spacing + 0.25,
+                    .y = dy,
                     .z = d.current_pos.y,
                 };
                 const color = getGoalColor(d.goal);
-                rl.DrawCube(pos, 0.5, 0.5, 0.5, color);
-                rl.DrawCubeWires(pos, 0.52, 0.52, 0.52, rl.Color{ .r = 0, .g = 0, .b = 0, .a = 180 });
+
+                if (is_ghost) {
+                    // Translucent ghost silhouette for dwarfs on Z +/- 1
+                    rl.DrawCubeWires(pos, 0.45, 0.45, 0.45, rl.Color{ .r = color.r, .g = color.g, .b = color.b, .a = 70 });
+                } else {
+                    rl.DrawCube(pos, 0.5, 0.5, 0.5, color);
+                    rl.DrawCubeWires(pos, 0.52, 0.52, 0.52, rl.Color{ .r = 0, .g = 0, .b = 0, .a = 180 });
+                }
             }
 
             state.mutex.unlock();
@@ -786,9 +1144,9 @@ pub fn main() !void {
         rl.EndMode3D();
 
         // Draw Z level labels in 2D projected space (zero heap allocations)
-        if (bounds.min_x < bounds.max_x and bounds.min_y < bounds.max_y) {
-            const pad_min_x = bounds.min_x - 5.0;
-            const pad_min_y = bounds.min_y - 5.0;
+        if (state.slice_mode == .all_levels and bounds.min_x < bounds.max_x and bounds.min_y < bounds.max_y) {
+            const pad_min_x = bounds.min_x - 4.0;
+            const pad_min_y = bounds.min_y - 4.0;
             for (bounds.z_levels[0..bounds.z_count]) |z| {
                 const zy = @as(f32, @floatFromInt(z)) * state.z_spacing;
                 const screen_pos = rl.GetWorldToScreen(.{ .x = pad_min_x, .y = zy, .z = pad_min_y - 2.0 }, camera);
@@ -800,11 +1158,15 @@ pub fn main() !void {
             }
         }
 
-        // --- Render UI Overlay ---
-        rl.DrawRectangle(10, 10, 420, 250, rl.Color{ .r = 15, .g = 15, .b = 25, .a = 230 });
-        rl.DrawRectangleLines(10, 10, 420, 250, rl.Color{ .r = 50, .g = 50, .b = 75, .a = 255 });
+        // ====================================================================
+        // --- INTERACTIVE UI OVERLAY (Phase 4 Dashboard & Sliders) ---
+        // ====================================================================
 
-        rl.DrawText("DFPulse 3D Real-Time Visualizer", 20, 20, 16, rl.GOLD);
+        // Panel 1: Main Status & Visualization Modes (Top-Left)
+        rl.DrawRectangleRec(ui_rec_main, rl.Color{ .r = 15, .g = 15, .b = 25, .a = 235 });
+        rl.DrawRectangleLinesEx(ui_rec_main, 1.0, rl.Color{ .r = 50, .g = 50, .b = 80, .a = 255 });
+
+        rl.DrawText("DFPulse — Topological 3D Traffic Visualizer", 20, 20, 15, rl.GOLD);
 
         state.mutex.lock();
         const total_dwarfs = state.dwarfs.count();
@@ -815,39 +1177,180 @@ pub fn main() !void {
 
         var buffer: [128]u8 = undefined;
         const total_text = std.fmt.bufPrintZ(&buffer, "Tracked Dwarves: {} | 3D-KDE Nodes: T:{} D:{}", .{ total_dwarfs, transit_nodes, dest_nodes }) catch "Tracked: Error";
-        rl.DrawText(total_text, 20, 45, 13, rl.WHITE);
+        rl.DrawText(total_text, 20, 42, 12, rl.WHITE);
 
-        const hm_text = std.fmt.bufPrintZ(&buffer, "Heatmap Mode [H]: {s}", .{mode_str}) catch "Mode: Error";
-        rl.DrawText(hm_text, 20, 68, 13, rl.LIME);
+        const hm_text = std.fmt.bufPrintZ(&buffer, "Heatmap Field [H]: {s}", .{mode_str}) catch "Mode: Error";
+        rl.DrawText(hm_text, 20, 62, 12, rl.LIME);
 
-        const center_status = if (state.camera_auto_center) "ENABLED (Soft-Follow)" else "DISABLED (Free-look)";
-        const center_text = std.fmt.bufPrintZ(&buffer, "Camera Auto-Center [C]: {s}", .{center_status}) catch "Auto-Center: Error";
-        rl.DrawText(center_text, 20, 91, 13, rl.WHITE);
+        // Clickable Button: Render Style [R]
+        const btn_style_rec = rl.Rectangle{ .x = 20, .y = 85, .width = 185, .height = 24 };
+        const hover_style = rl.CheckCollisionPointRec(mouse_pos, btn_style_rec);
+        if (hover_style and is_mouse_clicked) state.render_style = state.render_style.next();
+        rl.DrawRectangleRec(btn_style_rec, if (hover_style) rl.Color{ .r = 45, .g = 45, .b = 75, .a = 255 } else rl.Color{ .r = 25, .g = 25, .b = 45, .a = 255 });
+        rl.DrawRectangleLinesEx(btn_style_rec, 1.0, rl.Color{ .r = 70, .g = 70, .b = 110, .a = 255 });
+        const style_btn_str = std.fmt.bufPrintZ(&buffer, "[R] Style: {s}", .{if (state.render_style == .volumetric) "DVR Raymarch" else "Batched Quads"}) catch "Style";
+        rl.DrawText(style_btn_str, 26, 91, 11, if (state.render_style == .volumetric) rl.GOLD else rl.SKYBLUE);
 
-        const z_spacing_text = std.fmt.bufPrintZ(&buffer, "Z-Axis Spacing multiplier: {d:.1}", .{state.z_spacing}) catch "Spacing: Error";
-        rl.DrawText(z_spacing_text, 20, 114, 13, rl.WHITE);
+        // Clickable Button: Slice Mode [V]
+        const btn_slice_rec = rl.Rectangle{ .x = 215, .y = 85, .width = 190, .height = 24 };
+        const hover_slice = rl.CheckCollisionPointRec(mouse_pos, btn_slice_rec);
+        if (hover_slice and is_mouse_clicked) state.slice_mode = state.slice_mode.next();
+        rl.DrawRectangleRec(btn_slice_rec, if (hover_slice) rl.Color{ .r = 45, .g = 45, .b = 75, .a = 255 } else rl.Color{ .r = 25, .g = 25, .b = 45, .a = 255 });
+        rl.DrawRectangleLinesEx(btn_slice_rec, 1.0, rl.Color{ .r = 70, .g = 70, .b = 110, .a = 255 });
+        const slice_btn_str = std.fmt.bufPrintZ(&buffer, "[V] View: {s}", .{if (state.slice_mode == .sliced) "Sliced (Z±1)" else "All Z-Levels"}) catch "Slice";
+        rl.DrawText(slice_btn_str, 221, 91, 11, if (state.slice_mode == .sliced) rl.GOLD else rl.SKYBLUE);
 
-        // Control Legends
-        rl.DrawText("CONTROLS:", 20, 140, 12, rl.GOLD);
-        rl.DrawText("[Mouse Left Drag] Rotate view (Orbit)", 20, 160, 11, rl.LIGHTGRAY);
-        rl.DrawText("[Mouse Right Drag] Pan Camera", 20, 175, 11, rl.LIGHTGRAY);
-        rl.DrawText("[Mouse Wheel] Zoom In / Out", 20, 190, 11, rl.LIGHTGRAY);
-        rl.DrawText("[ [ / ] ] Adjust vertical Z spacing", 20, 205, 11, rl.LIGHTGRAY);
-        rl.DrawText("[H] Heatmap Mode  [T] Trails  [C] Auto-Center", 20, 220, 11, rl.LIGHTGRAY);
+        // Clickable Button: Projection [P]
+        const btn_proj_rec = rl.Rectangle{ .x = 20, .y = 115, .width = 185, .height = 24 };
+        const hover_proj = rl.CheckCollisionPointRec(mouse_pos, btn_proj_rec);
+        if (hover_proj and is_mouse_clicked) state.projection_mode = state.projection_mode.next();
+        rl.DrawRectangleRec(btn_proj_rec, if (hover_proj) rl.Color{ .r = 45, .g = 45, .b = 75, .a = 255 } else rl.Color{ .r = 25, .g = 25, .b = 45, .a = 255 });
+        rl.DrawRectangleLinesEx(btn_proj_rec, 1.0, rl.Color{ .r = 70, .g = 70, .b = 110, .a = 255 });
+        const proj_btn_str = std.fmt.bufPrintZ(&buffer, "[P] Proj: {s}", .{if (state.projection_mode == .orthographic) "2D Ortho" else "3D Perspective"}) catch "Proj";
+        rl.DrawText(proj_btn_str, 26, 121, 11, rl.WHITE);
 
-        // Heatmap + Activities legend at top right
-        rl.DrawRectangle(screen_width - 270, 10, 260, 200, rl.Color{ .r = 15, .g = 15, .b = 25, .a = 230 });
-        rl.DrawRectangleLines(screen_width - 270, 10, 260, 200, rl.Color{ .r = 50, .g = 50, .b = 75, .a = 255 });
-        rl.DrawText("HEATMAP (3D-KDE):", screen_width - 260, 20, 12, rl.GOLD);
-        rl.DrawText("#  Transit Hotspot (Orange)", screen_width - 260, 38, 11, rl.ORANGE);
-        rl.DrawText("#  Destination Sink (Cyan)", screen_width - 260, 53, 11, rl.SKYBLUE);
+        // Active Z Slice Stepper and Auto-Focus button
+        const btn_focus_rec = rl.Rectangle{ .x = 215, .y = 115, .width = 190, .height = 24 };
+        const hover_focus = rl.CheckCollisionPointRec(mouse_pos, btn_focus_rec);
+        if (hover_focus and is_mouse_clicked) state.auto_track_z = true;
+        rl.DrawRectangleRec(btn_focus_rec, if (hover_focus) rl.Color{ .r = 45, .g = 45, .b = 75, .a = 255 } else rl.Color{ .r = 25, .g = 25, .b = 45, .a = 255 });
+        rl.DrawRectangleLinesEx(btn_focus_rec, 1.0, rl.Color{ .r = 70, .g = 70, .b = 110, .a = 255 });
+        const focus_status_str = if (state.auto_track_z) "[F] Z: Swarm-Follow" else "[F] Z: Manual Focus";
+        rl.DrawText(focus_status_str, 221, 121, 11, if (state.auto_track_z) rl.LIME else rl.WHITE);
 
-        rl.DrawText("ACTIVITIES (Dwarves):", screen_width - 260, 75, 12, rl.GOLD);
-        rl.DrawText("o  Idle / No Goal (White)", screen_width - 260, 95, 11, rl.WHITE);
-        rl.DrawText("o  Work / Hauling (Orange)", screen_width - 260, 112, 11, rl.ORANGE);
-        rl.DrawText("o  Social / Eating (Sky Blue)", screen_width - 260, 129, 11, rl.SKYBLUE);
-        rl.DrawText("o  Sleeping / Resting (Lime)", screen_width - 260, 146, 11, rl.LIME);
-        rl.DrawText("o  Combat / Danger (Red)", screen_width - 260, 163, 11, rl.RED);
-        rl.DrawFPS(screen_width - 260, 182);
+        // Stepper for Active Z: [ - ] <Z> [ + ]
+        var stepper_z = Stepper{
+            .bounds = .{ .x = 20, .y = 148, .width = 185, .height = 24 },
+            .val_ptr = &state.active_z,
+            .min_val = bounds.min_z,
+            .max_val = bounds.max_z,
+            .label = "Slice Z",
+        };
+        _ = stepper_z.updateAndDraw(mouse_pos, is_mouse_clicked);
+
+        const z_info_str = std.fmt.bufPrintZ(&buffer, "Active Slice: Floor {}", .{state.active_z}) catch "Floor";
+        rl.DrawText(z_info_str, 221, 153, 12, rl.GOLD);
+
+        // --------------------------------------------------------------------
+        // Panel 2: Transfer Function & Hyperparameter Sliders (Mid-Left)
+        rl.DrawRectangleRec(ui_rec_tuning, rl.Color{ .r = 15, .g = 15, .b = 25, .a = 235 });
+        rl.DrawRectangleLinesEx(ui_rec_tuning, 1.0, rl.Color{ .r = 50, .g = 50, .b = 80, .a = 255 });
+
+        rl.DrawText("TRANSFER FUNCTION & TUNING (Phase 4)", 20, 215, 13, rl.GOLD);
+
+        // Slider 1: Sensitivity kappa
+        const kappa_lbl = std.fmt.bufPrintZ(&buffer, "Sensitivity (κ): {d:.2}", .{state.transfer_kappa}) catch "κ";
+        rl.DrawText(kappa_lbl, 20, 237, 11, rl.WHITE);
+        var slider_kappa = Slider{
+            .bounds = .{ .x = 20, .y = 253, .width = 240, .height = 14 },
+            .min_val = 0.1,
+            .max_val = 5.0,
+            .val_ptr = &state.transfer_kappa,
+            .label = "Sensitivity",
+        };
+        _ = slider_kappa.updateAndDraw(mouse_pos, is_mouse_down);
+
+        // Live Mini Transfer Curve Preview Box: alpha(D) = 1 - exp(-kappa * D)
+        const curve_rec = rl.Rectangle{ .x = 275, .y = 237, .width = 130, .height = 55 };
+        ui_mod.drawTransferCurvePreview(curve_rec, state.transfer_kappa);
+
+        // Slider 2: Decay Lambda
+        const lambda_lbl = std.fmt.bufPrintZ(&buffer, "Decay Rate (λ): {d:.3}", .{lambda_val}) catch "λ";
+        rl.DrawText(lambda_lbl, 20, 277, 11, rl.WHITE);
+        var slider_lambda = Slider{
+            .bounds = .{ .x = 20, .y = 293, .width = 240, .height = 14 },
+            .min_val = 0.005,
+            .max_val = 0.20,
+            .val_ptr = &lambda_val,
+            .label = "Decay Rate",
+        };
+        if (slider_lambda.updateAndDraw(mouse_pos, is_mouse_down)) {
+            state.mutex.lock();
+            state.engine.setLambda(lambda_val);
+            state.mutex.unlock();
+        }
+
+        // Slider 3: Kernel Bandwidth r
+        const bw_lbl = std.fmt.bufPrintZ(&buffer, "Kernel Bandwidth (r): {d:.1} voxels", .{bandwidth_val}) catch "r";
+        rl.DrawText(bw_lbl, 20, 317, 11, rl.WHITE);
+        var slider_bw = Slider{
+            .bounds = .{ .x = 20, .y = 333, .width = 385, .height = 14 },
+            .min_val = 1.0,
+            .max_val = 8.0,
+            .val_ptr = &bandwidth_val,
+            .label = "Bandwidth",
+        };
+        if (slider_bw.updateAndDraw(mouse_pos, is_mouse_down)) {
+            state.mutex.lock();
+            state.engine.setBandwidth(bandwidth_val);
+            state.mutex.unlock();
+        }
+
+        // Slider 4: Z-Axis Spacing Multiplier
+        const zs_lbl = std.fmt.bufPrintZ(&buffer, "Z-Axis Spacing: {d:.1}x", .{state.z_spacing}) catch "Z-Spacing";
+        rl.DrawText(zs_lbl, 20, 357, 11, rl.WHITE);
+        var slider_zs = Slider{
+            .bounds = .{ .x = 20, .y = 373, .width = 385, .height = 14 },
+            .min_val = 1.0,
+            .max_val = 15.0,
+            .val_ptr = &state.z_spacing,
+            .label = "Z-Spacing",
+        };
+        _ = slider_zs.updateAndDraw(mouse_pos, is_mouse_down);
+
+        // Active Z Slice Range Slider
+        var active_z_f32: f32 = @floatFromInt(state.active_z);
+        const z_range_min: f32 = @floatFromInt(bounds.min_z);
+        const z_range_max: f32 = @floatFromInt(@max(bounds.min_z + 1, bounds.max_z));
+        const z_slider_lbl = std.fmt.bufPrintZ(&buffer, "Floor Navigation: Z={}", .{state.active_z}) catch "Z Nav";
+        rl.DrawText(z_slider_lbl, 20, 397, 11, rl.WHITE);
+        var slider_active_z = Slider{
+            .bounds = .{ .x = 20, .y = 413, .width = 385, .height = 14 },
+            .min_val = z_range_min,
+            .max_val = z_range_max,
+            .val_ptr = &active_z_f32,
+            .label = "Floor Slice",
+        };
+        if (slider_active_z.updateAndDraw(mouse_pos, is_mouse_down)) {
+            state.active_z = @intFromFloat(@round(active_z_f32));
+            state.auto_track_z = false;
+        }
+
+        const ghost_text = "Vertical Ghosting: 25% opacity on Z-1 and Z+1 exposes stair shafts.";
+        rl.DrawText(ghost_text, 20, 435, 10, rl.SKYBLUE);
+
+        // --------------------------------------------------------------------
+        // Panel 3: Keyboard Controls & Shortcuts Legend (Bottom-Left)
+        rl.DrawRectangleRec(ui_rec_controls, rl.Color{ .r = 15, .g = 15, .b = 25, .a = 235 });
+        rl.DrawRectangleLinesEx(ui_rec_controls, 1.0, rl.Color{ .r = 50, .g = 50, .b = 80, .a = 255 });
+
+        rl.DrawText("CONTROLS & SHORTCUTS:", 20, 475, 12, rl.GOLD);
+        rl.DrawText("[Left Drag] Orbit 3D  |  [Right Drag] Pan  |  [Wheel] Zoom", 20, 495, 11, rl.LIGHTGRAY);
+        rl.DrawText("[R] Render Style (Batched Quads / Volumetric DVR)", 20, 513, 11, rl.LIGHTGRAY);
+        rl.DrawText("[V] Sliced View (All Z-Levels / Z±1 Vertical Ghosting)", 20, 531, 11, rl.LIGHTGRAY);
+        rl.DrawText("[P] Camera Projection (3D Perspective / 2D Orthographic)", 20, 549, 11, rl.LIGHTGRAY);
+        rl.DrawText("[PgUp / PgDn] Step Active Z  |  [F] Focus Dwarf Floor", 20, 567, 11, rl.LIGHTGRAY);
+        rl.DrawText("[1 / 2] Tune Sensitivity (κ)  |  [3 / 4] Tune Decay (λ)", 20, 585, 11, rl.LIGHTGRAY);
+        rl.DrawText("[5 / 6] Tune Bandwidth (r)    |  [ [ / ] ] Adjust Z Spacing", 20, 603, 11, rl.LIGHTGRAY);
+        rl.DrawText("[H] Heatmap Mode  |  [T] Trails  |  [C] Auto-Center Camera", 20, 621, 11, rl.LIGHTGRAY);
+
+        // --------------------------------------------------------------------
+        // Panel 4: Heatmap & Activities Legend (Top-Right)
+        rl.DrawRectangleRec(ui_rec_legend, rl.Color{ .r = 15, .g = 15, .b = 25, .a = 235 });
+        rl.DrawRectangleLinesEx(ui_rec_legend, 1.0, rl.Color{ .r = 50, .g = 50, .b = 80, .a = 255 });
+
+        rl.DrawText("HEATMAP (3D-KDE):", @intFromFloat(ui_rec_legend.x + 10), 20, 12, rl.GOLD);
+        rl.DrawText("#  Transit Hotspot (Orange)", @intFromFloat(ui_rec_legend.x + 10), 38, 11, rl.ORANGE);
+        rl.DrawText("#  Destination Sink (Cyan)", @intFromFloat(ui_rec_legend.x + 10), 54, 11, rl.SKYBLUE);
+        rl.DrawText("|  Stair Shaft Guide (Gold)", @intFromFloat(ui_rec_legend.x + 10), 70, 11, rl.YELLOW);
+
+        rl.DrawText("ACTIVITIES (Dwarves):", @intFromFloat(ui_rec_legend.x + 10), 92, 12, rl.GOLD);
+        rl.DrawText("o  Idle / No Goal (White)", @intFromFloat(ui_rec_legend.x + 10), 110, 11, rl.WHITE);
+        rl.DrawText("o  Work / Hauling (Orange)", @intFromFloat(ui_rec_legend.x + 10), 126, 11, rl.ORANGE);
+        rl.DrawText("o  Social / Eating (Sky Blue)", @intFromFloat(ui_rec_legend.x + 10), 142, 11, rl.SKYBLUE);
+        rl.DrawText("o  Sleeping / Resting (Lime)", @intFromFloat(ui_rec_legend.x + 10), 158, 11, rl.LIME);
+        rl.DrawText("o  Combat / Danger (Red)", @intFromFloat(ui_rec_legend.x + 10), 174, 11, rl.RED);
+
+        rl.DrawFPS(@intFromFloat(ui_rec_legend.x + 10), 200);
     }
 }

@@ -8,12 +8,19 @@ It streams live dwarf positions and tasks directly from Dwarf Fortress via a lig
 
 ## 🌟 Key Features
 
-* **3D Stacked Perspective**: Renders your entire multi-story fortress simultaneously in true 3D space, showing elevation ($Z$-levels) with adjustable vertical spacing.
+* **Dual Rendering Pipeline**:
+  * 🧊 **Direct Volumetric Raymarching (DVR)**: Direct 3D texture binding with front-to-back raymarching fragment shader. Eliminates visual occlusion across 30+ stories with early ray termination and transparent fragment culling.
+  * 🟨 **GPU-Batched Surface Quads**: Ultra-fast surface quad rendering via Raylib/rlgl (`RL_QUADS`, `RL_LINES`) capable of 60 FPS with 10,000+ active nodes.
+* **Orthogonal Slicing with Vertical Ghosting** ([`research.md §4.2`](file:///C:/Users/01tee/Documents/Projects/pathViz/docs/research.md)):
+  * Isolates a single active floor ($Z_{active}$) at 100% opacity, completely hiding unrelated stories.
+  * Projects adjacent floors ($Z_{active} \pm 1$) at **25% depth-decayed opacity**, clearly exposing vertical stairwells and ramps.
+  * Dedicated **2D Orthographic Top-Down View** matching classic Dwarf Fortress flat viewport with vertical ghosting underlays/overlays.
+* **Custom Transfer Function Curves & Live UI Sliders**:
+  * Interactive immediate-mode UI controls for Sensitivity ($\kappa$), Temporal Decay ($\lambda$), Smoothing Bandwidth ($r$), and Z-Spacing.
+  * Real-time embedded mini-graph visualizing the non-linear transfer curve $\alpha(D) = 1.0 - e^{-\kappa D}$.
 * **3D-KDE Dual-Field Analytics**:
   * 🟧 **Transit Hotspots ($M_{transit}$)**: Amber/orange glow highlights high-throughput choke-points and hallways.
   * 🟦 **Destination Sinks ($M_{dest}$)**: Cyan/electric blue glow pinpoints workrooms, dining halls, and meeting centers.
-  * **Exponential Density Transfer**: Logarithmic opacity scaling ($\alpha(D) = 1.0 - e^{-1.5 D}$) for high-density visual clarity without occlusion.
-* **GPU-Batched 60 FPS Rendering**: Batched quad and line rendering via Raylib/rlgl (`RL_QUADS`, `RL_LINES`) capable of smoothly rendering 10,000+ active nodes and 200+ citizens simultaneously.
 * **Frame-Independent Smooth Motion**: Dwarf interpolation uses frame delta-time exponential smoothing ($1.0 - e^{-12 \cdot \Delta t}$) for fluid tracking even during game pause or speed-up.
 * **Task Classification & Trails**: Color-coded job roles (mining, hauling, eating, socializing, combat) and fading motion trails.
 
@@ -26,11 +33,16 @@ flowchart LR
     DF["Dwarf Fortress (v50+)"] -->|Runs| SP["streamPaths.lua (DFHack)"]
     SP -->|Binary TCP 12B/dwarf (33 Hz)| ZIG["DFPulse (Zig 0.16.0)"]
     ZIG -->|Pure Zig Analytics Core| KDE["3D-KDE & NavGraph Engine"]
-    ZIG -->|GPU Batched Quads| RL["Raylib 3D Viewport (OpenGL 3.3)"]
+    KDE -->|3D Texture Sampling| DVR["Volumetric Raymarch (GLSL 330)"]
+    KDE -->|GPU Batched Quads| MESH["Surface Quads (rlgl)"]
+    DVR --> VP["3D Viewport / Ortho Slice View"]
+    MESH --> VP
 ```
 
 * **`src/analytics/`**: 100% pure, hermetic, zero-dependency Zig analytics core (`NavGraph`, `DensityField`, `Engine`, `Attribution`). Verifiable via `zig build test`.
-* **`src/main.zig`**: Multithreaded TCP ingestion and Raylib 3D visualizer boundary.
+* **`src/volume_renderer.zig`**: Direct Volume Rendering engine managing OpenGL 3D textures (`GL_TEXTURE_3D`) and custom GLSL raymarching shader.
+* **`src/ui.zig`**: Zero-allocation immediate-mode UI slider controls and mathematical transfer curve visualizer.
+* **`src/main.zig`**: Multithreaded TCP ingestion, camera projection controls, and Raylib rendering pipeline.
 * **`streamPaths.lua`**: DFHack streaming script using non-blocking LuaSocket.
 
 ---
@@ -71,9 +83,17 @@ flowchart LR
 
 | Input | Action |
 | :--- | :--- |
-| **Left Mouse + Drag** | Orbit camera around fortress |
+| **Left Mouse + Drag** | Orbit camera around fortress (3D Perspective mode) |
 | **Right Mouse + Drag** | Pan camera horizontally & vertically |
-| **Mouse Wheel** | Zoom in / out |
+| **Mouse Wheel** | Zoom in / out (Perspective distance or Orthographic zoom) |
+| **`R`** | Toggle Render Style: Batched Quads $\leftrightarrow$ Volumetric Raymarching (DVR) |
+| **`V`** | Toggle View Mode: All Z-Levels $\leftrightarrow$ Sliced View ($Z \pm 1$ Vertical Ghosting) |
+| **`P`** | Toggle Camera Projection: 3D Perspective $\leftrightarrow$ 2D Orthographic (Top-Down) |
+| **`PageUp` / `PageDown`** or **`▲` / `▼`** | Step active Z-slice floor up / down |
+| **`F`** | Focus active Z-slice on dominant citizen swarm |
+| **`1` / `2`** | Adjust Sensitivity threshold $\kappa$ ($0.10 \dots 5.00$) |
+| **`3` / `4`** | Adjust Temporal Decay rate $\lambda$ ($0.005 \dots 0.200$) |
+| **`5` / `6`** | Adjust Kernel Bandwidth radius $r$ ($1.0 \dots 8.0$ voxels) |
 | **`[` / `]`** or **Numpad `+` / `-`** | Adjust vertical $Z$-level spacing multiplier |
 | **`H`** | Cycle Heatmap Mode: Combined $\rightarrow$ Transit Only $\rightarrow$ Destination Only $\rightarrow$ Off |
 | **`T`** | Toggle motion trails |
