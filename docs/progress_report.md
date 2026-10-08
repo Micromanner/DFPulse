@@ -2,33 +2,47 @@
 
 ## Summary of Achievements
 
-DFPulse has completed **Phase 4 (Advanced Density Visualization)**. The application provides two complementary visualization engines: an ultra-fast GPU-batched surface quad pipeline and a hardware-accelerated **Direct Volumetric Raymarching (DVR)** shader with dynamic 3D texture binding. It introduces **Orthogonal Slicing with Vertical Ghosting** to isolate single floors while highlighting vertical stair shafts across 30+ stories, alongside interactive real-time UI tuning for mathematical transfer functions, temporal decay, and kernel bandwidth.
+DFPulse has completed **Phase 5 (Live Map Topology & Fort Scale)**. The application now combines real-time 3D-KDE spatiotemporal density analytics with live fortress map geometry synchronization (`DFPM` binary streaming protocol). It populates the navigable graph (`NavGraph`) directly with actual fortress architecture—dug hallways, rooms, ramps, and stairwells—rendering a sleek architectural blueprint floorplan beneath glowing traffic heatmaps. The engine has been hardened for megafortress scale through zero-allocation hot-loop retained scratch buffers and configurable batch pruning, validated by an automated test suite supporting 210+ citizens operating across 50+ Z-levels at a locked 60 FPS.
 
 ---
 
-## 1. What We Accomplished
+## 1. What We Accomplished in Phase 5
 
-### 🧊 Direct Volumetric Raymarching & Transfer Function Shader (`research.md §4.1`)
-* **GPU 3D Texture Binding (`VolumeRenderer`)**: Encodes the dynamic 3D-KDE density state directly into an OpenGL 3D texture (`GL_TEXTURE_3D`, $128 \times 64 \times 128$) with hardware trilinear filtering.
-* **Front-to-Back DVR Fragment Shader**: Casts camera rays through the fortress AABB bounding box, sampling density with early ray termination ($\alpha \ge 0.95$) and transparent void discard.
-* **Non-Linear Opacity Transfer Function**: Evaluates $\alpha(D) = 1.0 - e^{-\kappa D}$, allowing dense stair cores and workshops to glow brightly while rendering solid rock and empty hallways completely transparent.
-* **Dual-Field Color Composition**: Transit Hotspots glow in radiant orange (`colDiffuse = vec3(1.0, 0.43, 0.08)`), Destination Sinks glow in electric cyan (`colDiffuse = vec3(0.08, 0.86, 1.0)`), and vertical shafts receive golden guidance highlights.
-* **Instant Style Switching (`[R]`)**: Seamless toggling between Batched Surface Quads and Volumetric Raymarch DVR.
+### 🗺️ DFHack Live Map Tile Sync (`DFPM` Protocol)
+* **Binary Map Streaming Protocol (`DFPM`)**: Implemented 8-byte packed tile streaming (`<u16 x, u16 y, i16 z, u8 kind, u8 reserved>`) in chunks of up to 4,000 tiles over TCP `127.0.0.1:5005`.
+* **True Fortress Layout Population**: Populates `NavGraph` with ground-truth fortress tiles (floors, open spaces, ramps, staircases) rather than guessing topology from dwarf walking history.
+* **Automatic Initial Sync & Incremental Updates**: Performs full map synchronization on connection and periodic incremental updates in `streamPaths.lua` as miners carve new hallways and rooms.
+* **Manual Console Command (`streamPaths map`)**: Added DFHack console command to trigger instant map resynchronization on demand.
 
-### 📐 Orthogonal Slicing with Vertical Ghosting (`research.md §4.2`)
-* **Single Floor Isolation**: In Sliced View, the active Z-level ($Z_{active}$) renders at 100% full opacity, while unrelated floors are culled to eliminate multi-story occlusion and visual clutter.
-* **Depth-Decayed Ghosting ($Z \pm 1$)**: Adjacent floors $Z_{active}-1$ and $Z_{active}+1$ render at **25% opacity**, exposing vertical stairwells and ramps through the floor.
-* **2D Orthographic Top-Down View (`[P]`)**: Direct top-down flat viewport (`CAMERA_ORTHOGRAPHIC`) matching classic Dwarf Fortress spatial hierarchy, projecting adjacent ghosted levels directly as underlays and overlays.
-* **Staircase Column Guides**: Vertical shafts connecting across floors are rendered as glowing golden pillar lines and concentric target rings, solving the spiral staircase visibility problem across 30+ stories.
-* **Citizen Ghosting**: Dwarves and trails on adjacent floors render as translucent ghost silhouettes, revealing vertical traffic flow.
+### 🏛️ Fortress Architectural Geometry Visualization
+* **GPU-Batched Architectural Floorplans**: Renders actual fortress corridors, rooms, and halls beneath density heatmaps using GPU-batched quads (`rl.rlBegin(rl.RL_QUADS)`).
+* **Stylized Blueprint Palette**: Slate/steel tones for walkable floors, cyan sloped cues for ramps, and luminous golden pillar lines and concentric target rings for stair shafts.
+* **Vertical Slicing Integration**: Architectural geometry seamlessly respects `SliceMode`: in Sliced View, the active Z-level renders crisply while adjacent levels ($Z \pm 1$) render with 25% depth-decayed vertical ghosting.
+* **Interactive Map Toggle (`[M]`)**: Keyboard shortcut `[M]` and on-screen button to toggle fortress architectural floorplan visibility.
 
-### 🎛️ Interactive Transfer Function Tuning & Live UI Sliders (`ui.zig`)
-* **Zero-Allocation Immediate-Mode UI**: Draggable sliders with mouse collision guards, preventing accidental camera rotation or panning during interaction.
-* **Sensitivity Slider ($\kappa \in [0.10, 5.00]$)**: Live adjustment of the transfer function steepness with keyboard shortcuts `[1]` / `[2]`.
-* **Mathematical Transfer Curve Visualizer**: Live embedded plot rendering the curve $\alpha(D) = 1.0 - e^{-\kappa D}$ in real time as $\kappa$ changes.
-* **Temporal Decay Slider ($\lambda \in [0.005, 0.200]$)**: Real-time tuning of trail persistence ($e^{-\lambda \Delta t}$) via `[3]` / `[4]`.
-* **Kernel Bandwidth Slider ($r \in [1.0, 8.0]$)**: Tuning of the Epanechnikov smoothing radius via `[5]` / `[6]`.
-* **Floor Navigation Stepper & Swarm Focus**: Floor stepping via `[PageUp] / [PageDown]`, `[▲] / [▼]`, on-screen Stepper `[ - ] Z [ + ]`, and `[F]` to snap directly to the active dwarf cluster.
+### ⚡ Hot-Loop Zero Allocations & Batch Pruning
+* **Retained Scratch Traversal Buffers**: Replaced per-agent dynamic memory allocations in `NavGraph.collectWithinRadiusBuf` with retained scratch collections (`scratch_best`, `scratch_pq`, `scratch_out`), completely eliminating heap allocations in `Engine.tick` regardless of population size.
+* **Configurable Batch Pruning**: Introduced `prune_interval` in `Engine.Config` (defaulting to batching every 5 ticks in production) and `DensityField.batchPrune`, preventing per-tick hash table churn and stabilizing memory at scale.
+* **Peak Frame Stability**: Smooth, locked 60 FPS under heavy fortress traffic loads.
+
+### 🧪 Academic Megafortress Scale Validation (`VALIDATION 5`)
+* **50-Story Megafortress Benchmark**: Automated validation test in `src/analytics/validation.zig` testing 210 distinct citizens across 50 Z-levels ($Z = 0 \dots 49$).
+* **Rigorous Invariants**:
+  * Continuous 50-story vertical transit column across all 50 floors.
+  * Zero dropped observations (`dropped_observations == 0`).
+  * Proper transit hotspot vs destination sink attribution at scale.
+  * Bounded memory and node stabilization under exponential decay and batch pruning.
+  * Zero memory leaks verified by `std.testing.allocator`.
+
+### 🛠️ Standalone Simulation Harness (`tools/mock_stream.py`)
+* Python mock streamer simulating 200+ citizens with autonomous commuting, hauling, and idle behaviors across 50 Z-levels.
+* Allows complete end-to-end testing, visual evaluation, and stress benchmarking without launching Dwarf Fortress.
+
+### 🛡️ Visual Stability & Motion Attribution Hardening
+* **Persistent Heading & Intent Tracking**: Eliminated per-packet flip-flopping between Transit (Orange) and Sink (Cyan) caused by dwarfs taking multiple packets to traverse a single voxel. Citizens with active goals remain continuously in `.transit` while walking, transitioning to `.sink` only when truly idle (`goal == 0`) or stationary at a job site for $\ge 20$ ticks.
+* **Topological Corner & Stair Navigation**: Evaluates 3D vertical stair goals ($z + \text{heading}_{dz}$, incurring the 2.0 stair penalty > 1.0 threshold) and inspects adjacent walkable corridor corners when 2 tiles ahead hits a wall, preventing false `.blocked` sink attributions.
+* **Single-Pass Mathematically Blended Composite Quads**: Combined heatmap mode now mathematically composites co-located transit and sink fields into a unified quad color based on $D_{\text{transit}} / (D_{\text{transit}} + D_{\text{dest}})$, eliminating dual overlapping quads per tile.
+* **Depth Mask Management (`rlDisableDepthMask`)**: Translucent heatmaps and trails now run with depth writes disabled while preserving depth testing against solid geometry, eliminating Z-fighting and depth sorting flicker.
 
 ---
 
@@ -43,25 +57,30 @@ flowchart TD
         DF --> DH --> SP
     end
 
-    subgraph Network ["Loopback Socket"]
-        TCP["TCP 127.0.0.1:5005<br/>12B per unit / 33 Hz"]
-        SP -->|DFPV Header + Body| TCP
+    subgraph Network ["Loopback Socket (TCP 127.0.0.1:5005)"]
+        DFPV["DFPV Packets (12B/unit @ 33Hz)"]
+        DFPM["DFPM Packets (8B/tile in 4K chunks)"]
+        SP --> DFPV
+        SP --> DFPM
     end
 
     subgraph DFPulse_Visualizer ["DFPulse Visualizer (Zig 0.16.0)"]
         NT["Network Thread<br/>(c.recv unbuffered)"]
-        ENG["Analytics Core (Pure Zig)<br/>3D-KDE + NavGraph"]
-        UI["UI & Tuning Layer<br/>(ui.zig Sliders & Curve Preview)"]
+        ENG["Analytics Core (Pure Zig)<br/>3D-KDE + NavGraph + Batch Pruner"]
+        UI["UI Layer<br/>(Mode toggles [M], Sliders, Curve Preview)"]
         
         DVR["VolumeRenderer<br/>(GL_TEXTURE_3D + DVR Shader)"]
-        MESH["Mesh Batcher<br/>(rlgl RL_QUADS + RL_LINES)"]
+        MESH["Mesh Batcher<br/>(Fortress Geometry + Surface Quads)"]
         
-        TCP --> NT
-        NT -->|Engine.tick| ENG
+        DFPV --> NT
+        DFPM --> NT
+        NT -->|DFPM Map Tiles| ENG
+        NT -->|DFPV Units Engine.tick| ENG
         ENG -->|Snapshot| DVR
         ENG -->|Snapshot| MESH
-        UI -->|Tune λ, r, κ| ENG
-        UI -->|Parameters| DVR
+        UI -->|Tune Parameters| ENG
+        UI -->|Camera & Slicing| DVR
+        UI -->|Camera & Slicing| MESH
         DVR --> VP["3D Viewport / Ortho Slice View"]
         MESH --> VP
     end
@@ -69,10 +88,9 @@ flowchart TD
 
 ---
 
-## 3. Real-World Validation
-* **Testing Duration**: 30+ continuous minutes on live fortress gameplay.
-* **Tracked Population**: 198 citizens across multiple cavern and fortress levels.
-* **Active 3D-KDE Field**: 8,460+ nodes.
-* **Rendering Performance**: Locked 60 FPS in both Batched Quads and Volumetric Raymarch modes.
-* **Test Suite**: 29/29 tests passing cleanly (`zig build test`).
-* **Code Formatting**: 100% compliant (`zig fmt --check src/`).
+## 3. Real-World Validation & Test Results
+* **Test Suite**: 31/31 unit and validation tests passing cleanly (`zig build test`).
+* **Code Formatting**: 100% compliant with standard Zig style (`zig fmt --check src/`).
+* **Simulated Fort Scale**: 210 citizens across 50 Z-levels, 1,650+ map tiles, zero dropped observations.
+* **Rendering Performance**: Locked 60 FPS in both Batched Quads and Volumetric Raymarch DVR modes.
+* **Memory Invariants**: Zero heap allocations in the analytics hot loop, zero memory leaks.

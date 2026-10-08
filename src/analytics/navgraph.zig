@@ -10,17 +10,30 @@ pub const Voxel = struct {
     }
 };
 
-pub const TileKind = enum {
-    solid,
-    floor,
-    open,
-    up_stair,
-    down_stair,
-    updown_stair,
-    ramp,
+pub const TileKind = enum(u8) {
+    solid = 0,
+    floor = 1,
+    open = 2,
+    up_stair = 3,
+    down_stair = 4,
+    updown_stair = 5,
+    ramp = 6,
 
     pub fn isWalkable(k: TileKind) bool {
         return k != .solid;
+    }
+
+    pub fn fromInt(val: u8) ?TileKind {
+        return switch (val) {
+            0 => .solid,
+            1 => .floor,
+            2 => .open,
+            3 => .up_stair,
+            4 => .down_stair,
+            5 => .updown_stair,
+            6 => .ramp,
+            else => null,
+        };
     }
 };
 
@@ -33,6 +46,9 @@ test "TileKind.isWalkable: only solid is impassable" {
     try std.testing.expect(!TileKind.isWalkable(.solid));
     try std.testing.expect(TileKind.isWalkable(.floor));
     try std.testing.expect(TileKind.isWalkable(.updown_stair));
+    try std.testing.expectEqual(TileKind.floor, TileKind.fromInt(1).?);
+    try std.testing.expectEqual(TileKind.ramp, TileKind.fromInt(6).?);
+    try std.testing.expect(TileKind.fromInt(99) == null);
 }
 
 pub const Neighbor = struct { voxel: Voxel, cost: f32 };
@@ -58,15 +74,37 @@ fn cmpQItem(_: void, a: QItem, b: QItem) std.math.Order {
 }
 
 pub const NavGraph = struct {
+    allocator: std.mem.Allocator,
     tiles: std.AutoHashMap(Voxel, TileKind),
     stair_penalty: f32 = 2.0,
 
+    scratch_best: std.AutoHashMap(Voxel, f32),
+    scratch_pq: std.PriorityQueue(QItem, void, cmpQItem) = .empty,
+    scratch_out: std.ArrayList(VoxelDist) = .empty,
+
     pub fn init(allocator: std.mem.Allocator) NavGraph {
-        return .{ .tiles = std.AutoHashMap(Voxel, TileKind).init(allocator) };
+        return .{
+            .allocator = allocator,
+            .tiles = std.AutoHashMap(Voxel, TileKind).init(allocator),
+            .scratch_best = std.AutoHashMap(Voxel, f32).init(allocator),
+            .scratch_pq = .empty,
+            .scratch_out = .empty,
+        };
     }
 
     pub fn deinit(self: *NavGraph) void {
         self.tiles.deinit();
+        self.scratch_best.deinit();
+        self.scratch_pq.deinit(self.allocator);
+        self.scratch_out.deinit(self.allocator);
+    }
+
+    pub fn clear(self: *NavGraph) void {
+        self.tiles.clearRetainingCapacity();
+    }
+
+    pub fn count(self: *NavGraph) usize {
+        return self.tiles.count();
     }
 
     pub fn setTile(self: *NavGraph, v: Voxel, k: TileKind) !void {
@@ -112,43 +150,51 @@ pub const NavGraph = struct {
         return buf[0..n];
     }
 
-    pub fn collectWithinRadius(
+    /// Reusable buffer inward/outward Dijkstra traversal (zero per-tick allocations).
+    pub fn collectWithinRadiusBuf(
         self: *NavGraph,
-        allocator: std.mem.Allocator,
         origin: Voxel,
         r: f32,
-    ) ![]VoxelDist {
-        var out: std.ArrayList(VoxelDist) = .empty;
-        errdefer out.deinit(allocator);
-        if (!self.isWalkable(origin)) return try out.toOwnedSlice(allocator);
+    ) ![]const VoxelDist {
+        self.scratch_out.clearRetainingCapacity();
+        if (!self.isWalkable(origin)) return self.scratch_out.items;
 
-        var best = std.AutoHashMap(Voxel, f32).init(allocator);
-        defer best.deinit();
-        var pq: std.PriorityQueue(QItem, void, cmpQItem) = .empty;
-        defer pq.deinit(allocator);
+        self.scratch_best.clearRetainingCapacity();
+        self.scratch_pq.clearRetainingCapacity();
 
-        try best.put(origin, 0);
-        try pq.push(allocator, .{ .v = origin, .d = 0 });
+        try self.scratch_best.put(origin, 0);
+        try self.scratch_pq.push(self.allocator, .{ .v = origin, .d = 0 });
 
-        while (pq.pop()) |item| {
-            if (best.get(item.v)) |bd| {
+        while (self.scratch_pq.pop()) |item| {
+            if (self.scratch_best.get(item.v)) |bd| {
                 if (item.d > bd) continue; // stale entry
             }
-            try out.append(allocator, .{ .voxel = item.v, .dist = item.d });
+            try self.scratch_out.append(self.allocator, .{ .voxel = item.v, .dist = item.d });
 
             var nbuf: [6]Neighbor = undefined;
             const ns = self.neighbors(item.v, &nbuf);
             for (ns) |nb| {
                 const nd = item.d + nb.cost;
                 if (nd > r) continue;
-                const prev = best.get(nb.voxel);
+                const prev = self.scratch_best.get(nb.voxel);
                 if (prev == null or nd < prev.?) {
-                    try best.put(nb.voxel, nd);
-                    try pq.push(allocator, .{ .v = nb.voxel, .d = nd });
+                    try self.scratch_best.put(nb.voxel, nd);
+                    try self.scratch_pq.push(self.allocator, .{ .v = nb.voxel, .d = nd });
                 }
             }
         }
-        return try out.toOwnedSlice(allocator);
+        return self.scratch_out.items;
+    }
+
+    /// Legacy caller / test interface: returns owned slice.
+    pub fn collectWithinRadius(
+        self: *NavGraph,
+        allocator: std.mem.Allocator,
+        origin: Voxel,
+        r: f32,
+    ) ![]VoxelDist {
+        const slice = try self.collectWithinRadiusBuf(origin, r);
+        return allocator.dupe(VoxelDist, slice);
     }
 
     pub fn withinNetworkDistance(
@@ -158,9 +204,9 @@ pub const NavGraph = struct {
         b: Voxel,
         max_dist: f32,
     ) !bool {
+        _ = allocator;
         if (Voxel.eql(a, b)) return true;
-        const out = try self.collectWithinRadius(allocator, a, max_dist);
-        defer allocator.free(out);
+        const out = try self.collectWithinRadiusBuf(a, max_dist);
         for (out) |vd| {
             if (Voxel.eql(vd.voxel, b)) return true;
         }

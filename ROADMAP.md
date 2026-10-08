@@ -11,7 +11,7 @@ flowchart TD
     P2["Phase 2: Academic Analytics Core<br/>(COMPLETED)"]
     P3["Phase 3: Integration & Hardening<br/>(COMPLETED)"]
     P4["Phase 4: Advanced Density Visualization<br/>(COMPLETED)"]
-    P5["Phase 5: Live Map Topology & Scale<br/>(NEXT)"]
+    P5["Phase 5: Live Map Topology & Scale<br/>(COMPLETED)"]
 
     P1 --> P2 --> P3 --> P4 --> P5
 ```
@@ -63,10 +63,22 @@ flowchart TD
 
 ---
 
-## Phase 5: Map Geometry & Fort Scale `[NEXT]`
-
----
-
-## Phase 5: Map Geometry & Fort Scale `[FUTURE]`
-- [ ] **DFHack Map Tile Sync**: Stream fortress tile types (walls, dug areas, ramps, staircases) to populate `NavGraph` with actual fortress layout rather than implicit walking history.
-- [ ] **Batch Pruning & Scaling**: Stress testing with 200+ citizens across 50+ Z-levels.
+## Phase 5: Map Geometry & Fort Scale `[COMPLETED]`
+- [x] **DFHack Map Tile Sync (`DFPM` Protocol)**:
+  - High-performance binary map streaming protocol (`DFPM`, 8 bytes per tile) streaming true fortress layout (floors, open areas, stairs, ramps) rather than implicit walking history.
+  - Automatic initial synchronization upon connection and periodic incremental updates as miners dig new corridors.
+  - Console command `streamPaths map` / `streamPaths sync` for immediate manual resynchronization.
+- [x] **Fortress Architectural Geometry Visualization**:
+  - Batched GPU floorplan rendering displaying actual hallways, workshops, and rooms underneath the density heatmaps.
+  - Stylized blueprint aesthetic with slate floors, cyan ramp markers, and golden vertical stair columns.
+  - Keyboard shortcut `[M]` and on-screen button to toggle map geometry layout.
+- [x] **Hot-Loop Zero-Allocation & Retained Scratch Buffers**:
+  - Eliminated per-agent dynamic memory allocations in `NavGraph.collectWithinRadiusBuf` by retaining reusable Dijkstra scratch buffers (`scratch_best`, `scratch_pq`, `scratch_out`).
+  - Zero heap allocations per tick in `Engine.tick` across any citizen population size.
+- [x] **Configurable Batch Pruning**:
+  - Introduced `prune_interval` in `Engine.Config` and batch prune passes in `DensityField`, stabilizing memory and preventing per-tick hash table churn.
+- [x] **Academic Megafortress Scale Validation (`VALIDATION 5`)**:
+  - Test suite validating 210 citizens operating simultaneously across 50 Z-levels.
+  - Verified 50-story vertical stairwell continuity, zero dropped observations, proper transit vs destination attribution, and bounded memory with zero leaks under `std.testing.allocator`.
+- [x] **Mock Stream Simulation Harness (`tools/mock_stream.py`)**:
+  - Standalone multi-Z mock streamer simulating 200+ citizens across 50 Z-levels with live map geometry for testing without running Dwarf Fortress.

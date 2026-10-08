@@ -64,6 +64,11 @@ const Dwarf = struct {
     trail: [MAX_TRAIL_LENGTH]rl.Vector3,
     trail_count: usize,
     trail_index: usize,
+    last_v: Voxel,
+    heading_dx: i32 = 0,
+    heading_dy: i32 = 0,
+    heading_dz: i32 = 0,
+    stationary_ticks: u32 = 0,
 
     pub fn update(self: *Dwarf, dt: f32) void {
         // Smoothly interpolate current position toward target position using frame delta time
@@ -230,9 +235,12 @@ const AppState = struct {
     z_spacing: f32, // Vertical scale factor
     camera_auto_center: bool,
     current_tick: i64,
+    // Phase 5: Map Geometry & Fort Scale
+    has_synced_map: bool,
+    synced_map_tiles: usize,
+    show_map_geometry: bool,
     // Reusable buffers to avoid allocations in network ingestion:
     agent_batch: std.ArrayList(Agent),
-    last_voxels: std.AutoHashMap(u32, Voxel),
 
     pub fn init(allocator: std.mem.Allocator) !AppState {
         const graph = try allocator.create(NavGraph);
@@ -246,6 +254,7 @@ const AppState = struct {
             .engine = Engine.init(allocator, graph, .{
                 .lambda = 0.04,
                 .decay_interval = 1,
+                .prune_interval = 5, // Batch pruning every 5 ticks for rock-solid 60 FPS
                 .bandwidth = 3.0,
                 .stair_penalty = 2.0,
                 .arrival_threshold = 1.0,
@@ -263,8 +272,10 @@ const AppState = struct {
             .z_spacing = 6.0,
             .camera_auto_center = true,
             .current_tick = 0,
+            .has_synced_map = false,
+            .synced_map_tiles = 0,
+            .show_map_geometry = true,
             .agent_batch = .empty,
-            .last_voxels = std.AutoHashMap(u32, Voxel).init(allocator),
         };
     }
 
@@ -274,10 +285,15 @@ const AppState = struct {
         self.navgraph.deinit();
         self.allocator.destroy(self.navgraph);
         self.agent_batch.deinit(self.allocator);
-        self.last_voxels.deinit();
     }
 
     pub fn updateDwarf(self: *AppState, id: u32, x: f32, y: f32, z: f32, goal: u16) !Agent {
+        const curr_v = Voxel{
+            .x = @intFromFloat(x),
+            .y = @intFromFloat(y),
+            .z = @intFromFloat(z),
+        };
+
         const entry = try self.dwarfs.getOrPut(id);
 
         if (!entry.found_existing) {
@@ -290,56 +306,115 @@ const AppState = struct {
                 .trail = undefined,
                 .trail_count = 0,
                 .trail_index = 0,
+                .last_v = curr_v,
+                .heading_dx = 0,
+                .heading_dy = 0,
+                .heading_dz = 0,
+                .stationary_ticks = 0,
             };
-        } else {
-            entry.value_ptr.target_pos = .{ .x = x, .y = y, .z = z };
-            entry.value_ptr.goal = goal;
-            entry.value_ptr.active = true;
-        }
-
-        const curr_v = Voxel{
-            .x = @intFromFloat(x),
-            .y = @intFromFloat(y),
-            .z = @intFromFloat(z),
-        };
-
-        const prev_v = self.last_voxels.get(id);
-
-        // Infer navigation topology
-        if (prev_v) |pv| {
-            if (pv.z != curr_v.z) {
-                // Dwarf moved vertically between floors -> stairs or ramp
-                try self.navgraph.setTile(pv, .updown_stair);
-                try self.navgraph.setTile(curr_v, .updown_stair);
-            } else if (!self.navgraph.isWalkable(curr_v)) {
-                try self.navgraph.setTile(curr_v, .floor);
-            }
-        } else {
             if (!self.navgraph.isWalkable(curr_v)) {
                 try self.navgraph.setTile(curr_v, .floor);
             }
+        } else {
+            const dwarf = entry.value_ptr;
+            dwarf.target_pos = .{ .x = x, .y = y, .z = z };
+            dwarf.goal = goal;
+            dwarf.active = true;
+
+            if (!Voxel.eql(dwarf.last_v, curr_v)) {
+                const dx = curr_v.x - dwarf.last_v.x;
+                const dy = curr_v.y - dwarf.last_v.y;
+                const dz = curr_v.z - dwarf.last_v.z;
+                if (dx != 0 or dy != 0 or dz != 0) {
+                    dwarf.heading_dx = std.math.clamp(dx, -1, 1);
+                    dwarf.heading_dy = std.math.clamp(dy, -1, 1);
+                    dwarf.heading_dz = std.math.clamp(dz, -1, 1);
+                }
+                dwarf.stationary_ticks = 0;
+
+                // Infer navigation topology on vertical or horizontal movement
+                if (dwarf.last_v.z != curr_v.z) {
+                    if (!self.has_synced_map or !self.navgraph.isWalkable(dwarf.last_v)) {
+                        try self.navgraph.setTile(dwarf.last_v, .updown_stair);
+                    }
+                    if (!self.has_synced_map or !self.navgraph.isWalkable(curr_v)) {
+                        try self.navgraph.setTile(curr_v, .updown_stair);
+                    }
+                } else if (!self.navgraph.isWalkable(curr_v)) {
+                    try self.navgraph.setTile(curr_v, .floor);
+                }
+                dwarf.last_v = curr_v;
+            } else {
+                dwarf.stationary_ticks += 1;
+                if (!self.navgraph.isWalkable(curr_v)) {
+                    try self.navgraph.setTile(curr_v, .floor);
+                }
+            }
         }
 
-        try self.last_voxels.put(id, curr_v);
+        const dwarf = entry.value_ptr;
 
-        // Determine agent transit vs destination motion
-        const is_moving = if (prev_v) |pv| !Voxel.eql(pv, curr_v) else false;
-        if (goal != 0 and is_moving) {
-            // Predict forward target voxel along direction of motion
-            const dx = if (prev_v) |pv| curr_v.x - pv.x else 0;
-            const dy = if (prev_v) |pv| curr_v.y - pv.y else 0;
-            const goal_v = Voxel{
-                .x = curr_v.x + dx * 2,
-                .y = curr_v.y + dy * 2,
-                .z = curr_v.z,
-            };
-            if (!self.navgraph.isWalkable(goal_v)) {
-                try self.navgraph.setTile(goal_v, .floor);
+        // Determine agent transit vs destination motion:
+        // A dwarf is in Transit if:
+        // 1. They have an active goal (goal != 0)
+        // 2. They have not been stationary at this voxel for >= 20 ticks (avoids per-packet flip-flop while walking)
+        // 3. They have a known travel heading
+        const is_in_transit = (goal != 0) and (dwarf.stationary_ticks < 20) and
+            (dwarf.heading_dx != 0 or dwarf.heading_dy != 0 or dwarf.heading_dz != 0);
+
+        var chosen_goal: ?Voxel = null;
+
+        if (is_in_transit) {
+            if (dwarf.heading_dz != 0) {
+                const stair_goal = Voxel{
+                    .x = curr_v.x,
+                    .y = curr_v.y,
+                    .z = curr_v.z + dwarf.heading_dz,
+                };
+                if (!self.has_synced_map and !self.navgraph.isWalkable(stair_goal)) {
+                    try self.navgraph.setTile(stair_goal, .updown_stair);
+                }
+                if (self.navgraph.isWalkable(stair_goal)) {
+                    chosen_goal = stair_goal;
+                }
+            } else if (dwarf.heading_dx != 0 or dwarf.heading_dy != 0) {
+                const goal2 = Voxel{
+                    .x = curr_v.x + dwarf.heading_dx * 2,
+                    .y = curr_v.y + dwarf.heading_dy * 2,
+                    .z = curr_v.z,
+                };
+                if (!self.has_synced_map and !self.navgraph.isWalkable(goal2)) {
+                    try self.navgraph.setTile(goal2, .floor);
+                }
+
+                if (self.navgraph.isWalkable(goal2)) {
+                    chosen_goal = goal2;
+                } else {
+                    // Forward step hits a wall/corner: check around corner from step 1
+                    const step1 = Voxel{
+                        .x = curr_v.x + dwarf.heading_dx,
+                        .y = curr_v.y + dwarf.heading_dy,
+                        .z = curr_v.z,
+                    };
+                    if (self.navgraph.isWalkable(step1)) {
+                        var nbuf: [6]navgraph.Neighbor = undefined;
+                        const ns = self.navgraph.neighbors(step1, &nbuf);
+                        for (ns) |nb| {
+                            if (!Voxel.eql(nb.voxel, curr_v) and self.navgraph.isWalkable(nb.voxel)) {
+                                chosen_goal = nb.voxel;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
+        }
+
+        if (chosen_goal) |gv| {
             return Agent{
                 .id = id,
                 .pos = curr_v,
-                .goal = goal_v,
+                .goal = gv,
                 .path_resolved = true,
             };
         } else {
@@ -454,20 +529,25 @@ fn handleClient(socket: Socket, state: *AppState) !void {
             total_received += @intCast(bytes_received);
         }
 
-        if (!std.mem.eql(u8, header[0..4], "DFPV")) {
+        const is_unit_packet = std.mem.eql(u8, header[0..4], "DFPV");
+        const is_map_packet = std.mem.eql(u8, header[0..4], "DFPM");
+
+        if (!is_unit_packet and !is_map_packet) {
             std.log.err("Invalid magic received: '{s}' (hex: {x} {x} {x} {x})", .{ header[0..4], header[0], header[1], header[2], header[3] });
             return error.InvalidMagic;
         }
 
         const count = std.mem.readInt(u16, header[4..6], .little);
-        const total_body_bytes: usize = @as(usize, count) * 12;
+        const flags_or_reserved = std.mem.readInt(u16, header[6..8], .little);
+        const item_size: usize = if (is_unit_packet) 12 else 8;
+        const total_body_bytes: usize = @as(usize, count) * item_size;
 
         if (total_body_bytes > payload_buf.len) {
-            std.log.err("Unit count {} exceeds payload buffer size", .{count});
+            std.log.err("Item count {} exceeds payload buffer size", .{count});
             return error.BufferOverflow;
         }
 
-        // 2. Read full unit payload from socket (outside of mutex lock)
+        // 2. Read full payload from socket (outside of mutex lock)
         total_received = 0;
         while (total_received < total_body_bytes) {
             const dest_ptr: [*]u8 = @ptrCast(&payload_buf);
@@ -489,8 +569,9 @@ fn handleClient(socket: Socket, state: *AppState) !void {
             total_received += @intCast(bytes_received);
         }
 
-        // 3. Process units and update analytics engine (under mutex lock, no network I/O!)
-        {
+        // 3. Process packet
+        if (is_unit_packet) {
+            // --- UNIT POSITIONS (DFPV) ---
             state.mutex.lock();
             defer state.mutex.unlock();
 
@@ -513,6 +594,44 @@ fn handleClient(socket: Socket, state: *AppState) !void {
 
             state.current_tick += 1;
             try state.engine.tick(state.agent_batch.items, state.current_tick);
+        } else {
+            // --- FORTRESS MAP GEOMETRY TILES (DFPM) ---
+            state.mutex.lock();
+            defer state.mutex.unlock();
+
+            // Flag 0x0001: Clear existing navgraph tiles before sync
+            if ((flags_or_reserved & 0x0001) != 0) {
+                state.navgraph.clear();
+            }
+
+            var offset: usize = 0;
+            var i: u16 = 0;
+            while (i < count) : (i += 1) {
+                const t_slice = payload_buf[offset .. offset + 8];
+                const x = std.mem.readInt(u16, t_slice[0..2], .little);
+                const y = std.mem.readInt(u16, t_slice[2..4], .little);
+                const z = std.mem.readInt(i16, t_slice[4..6], .little);
+                const kind_raw = t_slice[6];
+                // t_slice[7] is reserved
+                offset += 8;
+
+                const v = Voxel{
+                    .x = @as(i32, @intCast(x)),
+                    .y = @as(i32, @intCast(y)),
+                    .z = @as(i32, @intCast(z)),
+                };
+
+                if (navgraph.TileKind.fromInt(kind_raw)) |kind| {
+                    if (kind != .solid) {
+                        try state.navgraph.setTile(v, kind);
+                    } else {
+                        _ = state.navgraph.tiles.remove(v);
+                    }
+                }
+            }
+
+            state.has_synced_map = true;
+            state.synced_map_tiles = state.navgraph.count();
         }
     }
 }
@@ -615,10 +734,10 @@ pub fn main() !void {
         const is_mouse_down = rl.IsMouseButtonDown(rl.MOUSE_BUTTON_LEFT);
         const is_mouse_clicked = rl.IsMouseButtonPressed(rl.MOUSE_BUTTON_LEFT);
 
-        const ui_rec_main = rl.Rectangle{ .x = 10, .y = 10, .width = 410, .height = 185 };
-        const ui_rec_tuning = rl.Rectangle{ .x = 10, .y = 205, .width = 410, .height = 250 };
-        const ui_rec_controls = rl.Rectangle{ .x = 10, .y = 465, .width = 410, .height = 190 };
-        const ui_rec_legend = rl.Rectangle{ .x = @as(f32, @floatFromInt(cur_w)) - 270, .y = 10, .width = 260, .height = 230 };
+        const ui_rec_main = rl.Rectangle{ .x = 10, .y = 10, .width = 410, .height = 215 };
+        const ui_rec_tuning = rl.Rectangle{ .x = 10, .y = 235, .width = 410, .height = 245 };
+        const ui_rec_controls = rl.Rectangle{ .x = 10, .y = 490, .width = 410, .height = 195 };
+        const ui_rec_legend = rl.Rectangle{ .x = @as(f32, @floatFromInt(cur_w)) - 270, .y = 10, .width = 260, .height = 245 };
 
         const is_mouse_over_ui = rl.CheckCollisionPointRec(mouse_pos, ui_rec_main) or
             rl.CheckCollisionPointRec(mouse_pos, ui_rec_tuning) or
@@ -699,6 +818,7 @@ pub fn main() !void {
         if (rl.IsKeyPressed(rl.KEY_P)) state.projection_mode = state.projection_mode.next();
         if (rl.IsKeyPressed(rl.KEY_T)) state.show_trails = !state.show_trails;
         if (rl.IsKeyPressed(rl.KEY_C)) state.camera_auto_center = !state.camera_auto_center;
+        if (rl.IsKeyPressed(rl.KEY_M)) state.show_map_geometry = !state.show_map_geometry;
 
         // Active Z-slice stepping
         if (rl.IsKeyPressed(rl.KEY_PAGE_UP) or rl.IsKeyPressed(rl.KEY_UP)) {
@@ -815,6 +935,35 @@ pub fn main() !void {
                 if (v.z > bounds.max_z) bounds.max_z = v.z;
             }
 
+            // If no dwarves or density nodes yet, sample synced map tiles for initial framing
+            if (!bounds.has_dwarfs and !bounds.has_nodes and state.navgraph.tiles.count() > 0) {
+                var it_nav_b = state.navgraph.tiles.iterator();
+                while (it_nav_b.next()) |entry| {
+                    bounds.has_nodes = true;
+                    const v = entry.key_ptr.*;
+                    const fx: f32 = @floatFromInt(v.x);
+                    const fy: f32 = @floatFromInt(v.y);
+                    if (fx < bounds.min_x) bounds.min_x = fx;
+                    if (fx > bounds.max_x) bounds.max_x = fx;
+                    if (fy < bounds.min_y) bounds.min_y = fy;
+                    if (fy > bounds.max_y) bounds.max_y = fy;
+                    if (v.z < bounds.min_z) bounds.min_z = v.z;
+                    if (v.z > bounds.max_z) bounds.max_z = v.z;
+
+                    var exists = false;
+                    for (bounds.z_levels[0..bounds.z_count]) |lvl| {
+                        if (lvl == v.z) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists and bounds.z_count < bounds.z_levels.len) {
+                        bounds.z_levels[bounds.z_count] = v.z;
+                        bounds.z_count += 1;
+                    }
+                }
+            }
+
             state.mutex.unlock();
         }
 
@@ -910,6 +1059,58 @@ pub fn main() !void {
 
             state.mutex.lock();
 
+            // 0. Draw Fortress Architectural Geometry (Phase 5 Map Sync)
+            if (state.show_map_geometry and state.navgraph.tiles.count() > 0) {
+                rl.rlBegin(rl.RL_QUADS);
+                var it_map = state.navgraph.tiles.iterator();
+                while (it_map.next()) |entry| {
+                    const v = entry.key_ptr.*;
+                    const kind = entry.value_ptr.*;
+                    if (!kind.isWalkable()) continue;
+
+                    var py = @as(f32, @floatFromInt(v.z)) * state.z_spacing - 0.02;
+                    var slice_factor: f32 = 1.0;
+
+                    if (state.slice_mode == .sliced) {
+                        const dz = @abs(v.z - state.active_z);
+                        if (dz == 0) {
+                            slice_factor = 1.0;
+                        } else if (dz == 1) {
+                            slice_factor = 0.25; // 25% depth-decayed vertical ghosting
+                            if (state.projection_mode == .orthographic) {
+                                const z_off: f32 = if (v.z < state.active_z) -0.05 else -0.01;
+                                py = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing + z_off;
+                            }
+                        } else {
+                            continue; // Culled outside slice window
+                        }
+                    }
+
+                    const px = @as(f32, @floatFromInt(v.x));
+                    const pz = @as(f32, @floatFromInt(v.y));
+
+                    const alpha: u8 = @intFromFloat(std.math.clamp(130.0 * slice_factor, 15.0, 180.0));
+                    switch (kind) {
+                        .floor, .open => {
+                            rl.rlColor4ub(28, 34, 48, alpha);
+                        },
+                        .ramp => {
+                            rl.rlColor4ub(35, 75, 105, alpha);
+                        },
+                        .up_stair, .down_stair, .updown_stair => {
+                            rl.rlColor4ub(80, 65, 25, alpha);
+                        },
+                        .solid => continue,
+                    }
+
+                    rl.rlVertex3f(px - 0.48, py, pz - 0.48);
+                    rl.rlVertex3f(px - 0.48, py, pz + 0.48);
+                    rl.rlVertex3f(px + 0.48, py, pz + 0.48);
+                    rl.rlVertex3f(px + 0.48, py, pz - 0.48);
+                }
+                rl.rlEnd();
+            }
+
             // 1. Draw 3D-KDE Density Heatmaps
             if (state.heatmap_mode != .off) {
                 const snap = state.engine.snapshot();
@@ -939,9 +1140,98 @@ pub fn main() !void {
                     );
                 } else {
                     // --- BATCHED QUADS WITH CUSTOM TRANSFER CURVE & VERTICAL GHOSTING ---
-                    // Transit Hotspots (Orange / Amber)
-                    if (state.heatmap_mode == .combined or state.heatmap_mode == .transit) {
-                        rl.rlBegin(rl.RL_QUADS);
+                    // Disable depth buffer writes for translucent heatmap rendering to completely eliminate Z-fighting
+                    rl.rlDisableDepthMask();
+                    defer rl.rlEnableDepthMask();
+
+                    rl.rlBegin(rl.RL_QUADS);
+
+                    if (state.heatmap_mode == .combined) {
+                        // Pass A: Draw all transit voxels (blended with dest if co-located)
+                        var t_it = snap.transit.iterator();
+                        while (t_it.next()) |entry| {
+                            const d_transit = entry.value_ptr.*;
+                            const v = entry.key_ptr.*;
+                            const d_dest = snap.dest.get(v);
+                            const d_eff = d_transit + d_dest;
+
+                            if (d_eff >= 0.02) {
+                                var slice_factor: f32 = 1.0;
+                                var py = @as(f32, @floatFromInt(v.z)) * state.z_spacing;
+
+                                if (state.slice_mode == .sliced) {
+                                    const dz = @abs(v.z - state.active_z);
+                                    if (dz == 0) {
+                                        slice_factor = 1.0;
+                                    } else if (dz == 1) {
+                                        slice_factor = 0.25; // 25% depth-decayed vertical ghosting (research.md §4.2)
+                                        if (state.projection_mode == .orthographic) {
+                                            const z_off: f32 = if (v.z < state.active_z) -0.04 else 0.04;
+                                            py = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing + z_off;
+                                        }
+                                    } else {
+                                        continue;
+                                    }
+                                }
+
+                                const blend = d_transit / @max(d_eff, 0.001);
+                                // Mathematically blend Orange (255, 110, 20) and Cyan (20, 220, 255)
+                                const r: u8 = @intFromFloat(std.math.clamp(blend * 255.0 + (1.0 - blend) * 20.0, 0.0, 255.0));
+                                const g: u8 = @intFromFloat(std.math.clamp(blend * 110.0 + (1.0 - blend) * 220.0, 0.0, 255.0));
+                                const b: u8 = @intFromFloat(std.math.clamp(blend * 20.0 + (1.0 - blend) * 255.0, 0.0, 255.0));
+
+                                const alpha_f = (1.0 - std.math.exp(-state.transfer_kappa * d_eff)) * slice_factor;
+                                const alpha: u8 = @intFromFloat(std.math.clamp(alpha_f * 210.0 + 30.0 * slice_factor, 10.0, 240.0));
+                                const px = @as(f32, @floatFromInt(v.x));
+                                const pz = @as(f32, @floatFromInt(v.y));
+
+                                rl.rlColor4ub(r, g, b, alpha);
+                                rl.rlVertex3f(px - 0.475, py, pz - 0.475);
+                                rl.rlVertex3f(px - 0.475, py, pz + 0.475);
+                                rl.rlVertex3f(px + 0.475, py, pz + 0.475);
+                                rl.rlVertex3f(px + 0.475, py, pz - 0.475);
+                            }
+                        }
+
+                        // Pass B: Draw pure destination voxels that had zero transit density
+                        var d_it = snap.dest.iterator();
+                        while (d_it.next()) |entry| {
+                            const v = entry.key_ptr.*;
+                            if (snap.transit.get(v) > 0.0) continue; // Already drawn in Pass A
+
+                            const d_dest = entry.value_ptr.*;
+                            if (d_dest >= 0.02) {
+                                var slice_factor: f32 = 1.0;
+                                var py = @as(f32, @floatFromInt(v.z)) * state.z_spacing;
+
+                                if (state.slice_mode == .sliced) {
+                                    const dz = @abs(v.z - state.active_z);
+                                    if (dz == 0) {
+                                        slice_factor = 1.0;
+                                    } else if (dz == 1) {
+                                        slice_factor = 0.25;
+                                        if (state.projection_mode == .orthographic) {
+                                            const z_off: f32 = if (v.z < state.active_z) -0.04 else 0.04;
+                                            py = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing + z_off;
+                                        }
+                                    } else {
+                                        continue;
+                                    }
+                                }
+
+                                const alpha_f = (1.0 - std.math.exp(-state.transfer_kappa * d_dest)) * slice_factor;
+                                const alpha: u8 = @intFromFloat(std.math.clamp(alpha_f * 210.0 + 30.0 * slice_factor, 10.0, 240.0));
+                                const px = @as(f32, @floatFromInt(v.x));
+                                const pz = @as(f32, @floatFromInt(v.y));
+
+                                rl.rlColor4ub(20, 220, 255, alpha);
+                                rl.rlVertex3f(px - 0.475, py, pz - 0.475);
+                                rl.rlVertex3f(px - 0.475, py, pz + 0.475);
+                                rl.rlVertex3f(px + 0.475, py, pz + 0.475);
+                                rl.rlVertex3f(px + 0.475, py, pz - 0.475);
+                            }
+                        }
+                    } else if (state.heatmap_mode == .transit) {
                         var t_it = snap.transit.iterator();
                         while (t_it.next()) |entry| {
                             const d_val = entry.value_ptr.*;
@@ -955,7 +1245,7 @@ pub fn main() !void {
                                     if (dz == 0) {
                                         slice_factor = 1.0;
                                     } else if (dz == 1) {
-                                        slice_factor = 0.25; // 25% depth-decayed vertical ghosting (research.md §4.2)
+                                        slice_factor = 0.25;
                                         if (state.projection_mode == .orthographic) {
                                             const z_off: f32 = if (v.z < state.active_z) -0.04 else 0.04;
                                             py = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing + z_off;
@@ -977,28 +1267,23 @@ pub fn main() !void {
                                 rl.rlVertex3f(px + 0.475, py, pz - 0.475);
                             }
                         }
-                        rl.rlEnd();
-                    }
-
-                    // Destination Sinks (Cyan / Electric Blue)
-                    if (state.heatmap_mode == .combined or state.heatmap_mode == .destination) {
-                        rl.rlBegin(rl.RL_QUADS);
+                    } else if (state.heatmap_mode == .destination) {
                         var d_it = snap.dest.iterator();
                         while (d_it.next()) |entry| {
                             const d_val = entry.value_ptr.*;
                             if (d_val >= 0.02) {
                                 const v = entry.key_ptr.*;
                                 var slice_factor: f32 = 1.0;
-                                var py = @as(f32, @floatFromInt(v.z)) * state.z_spacing + 0.02;
+                                var py = @as(f32, @floatFromInt(v.z)) * state.z_spacing;
 
                                 if (state.slice_mode == .sliced) {
                                     const dz = @abs(v.z - state.active_z);
                                     if (dz == 0) {
                                         slice_factor = 1.0;
                                     } else if (dz == 1) {
-                                        slice_factor = 0.25; // 25% depth-decayed vertical ghosting
+                                        slice_factor = 0.25;
                                         if (state.projection_mode == .orthographic) {
-                                            const z_off: f32 = if (v.z < state.active_z) -0.03 else 0.05;
+                                            const z_off: f32 = if (v.z < state.active_z) -0.04 else 0.04;
                                             py = @as(f32, @floatFromInt(state.active_z)) * state.z_spacing + z_off;
                                         }
                                     } else {
@@ -1018,8 +1303,9 @@ pub fn main() !void {
                                 rl.rlVertex3f(px + 0.475, py, pz - 0.475);
                             }
                         }
-                        rl.rlEnd();
                     }
+
+                    rl.rlEnd();
                 }
             }
 
@@ -1055,6 +1341,7 @@ pub fn main() !void {
 
             // 2. Draw Trails (in 3D) - Batched line rendering
             if (state.show_trails) {
+                rl.rlDisableDepthMask();
                 rl.rlBegin(rl.RL_LINES);
                 var it = state.dwarfs.valueIterator();
                 while (it.next()) |d| {
@@ -1099,6 +1386,7 @@ pub fn main() !void {
                     }
                 }
                 rl.rlEnd();
+                rl.rlEnableDepthMask();
             }
 
             // 3. Draw Dwarfs (in 3D) - Fast stylized voxel cubes with vertical ghosting support
@@ -1173,54 +1461,56 @@ pub fn main() !void {
         const transit_nodes = state.engine.transit.count();
         const dest_nodes = state.engine.dest.count();
         const mode_str = state.heatmap_mode.label();
+        const total_map_tiles = state.navgraph.count();
+        const is_map_synced = state.has_synced_map;
         state.mutex.unlock();
 
         var buffer: [128]u8 = undefined;
-        const total_text = std.fmt.bufPrintZ(&buffer, "Tracked Dwarves: {} | 3D-KDE Nodes: T:{} D:{}", .{ total_dwarfs, transit_nodes, dest_nodes }) catch "Tracked: Error";
-        rl.DrawText(total_text, 20, 42, 12, rl.WHITE);
+        const total_text = std.fmt.bufPrintZ(&buffer, "Tracked Dwarves: {} | Map Tiles: {} | KDE: T:{} D:{}", .{ total_dwarfs, total_map_tiles, transit_nodes, dest_nodes }) catch "Tracked: Error";
+        rl.DrawText(total_text, 20, 42, 11, rl.WHITE);
 
         const hm_text = std.fmt.bufPrintZ(&buffer, "Heatmap Field [H]: {s}", .{mode_str}) catch "Mode: Error";
-        rl.DrawText(hm_text, 20, 62, 12, rl.LIME);
+        rl.DrawText(hm_text, 20, 60, 12, rl.LIME);
 
         // Clickable Button: Render Style [R]
-        const btn_style_rec = rl.Rectangle{ .x = 20, .y = 85, .width = 185, .height = 24 };
+        const btn_style_rec = rl.Rectangle{ .x = 20, .y = 82, .width = 185, .height = 24 };
         const hover_style = rl.CheckCollisionPointRec(mouse_pos, btn_style_rec);
         if (hover_style and is_mouse_clicked) state.render_style = state.render_style.next();
         rl.DrawRectangleRec(btn_style_rec, if (hover_style) rl.Color{ .r = 45, .g = 45, .b = 75, .a = 255 } else rl.Color{ .r = 25, .g = 25, .b = 45, .a = 255 });
         rl.DrawRectangleLinesEx(btn_style_rec, 1.0, rl.Color{ .r = 70, .g = 70, .b = 110, .a = 255 });
         const style_btn_str = std.fmt.bufPrintZ(&buffer, "[R] Style: {s}", .{if (state.render_style == .volumetric) "DVR Raymarch" else "Batched Quads"}) catch "Style";
-        rl.DrawText(style_btn_str, 26, 91, 11, if (state.render_style == .volumetric) rl.GOLD else rl.SKYBLUE);
+        rl.DrawText(style_btn_str, 26, 88, 11, if (state.render_style == .volumetric) rl.GOLD else rl.SKYBLUE);
 
         // Clickable Button: Slice Mode [V]
-        const btn_slice_rec = rl.Rectangle{ .x = 215, .y = 85, .width = 190, .height = 24 };
+        const btn_slice_rec = rl.Rectangle{ .x = 215, .y = 82, .width = 190, .height = 24 };
         const hover_slice = rl.CheckCollisionPointRec(mouse_pos, btn_slice_rec);
         if (hover_slice and is_mouse_clicked) state.slice_mode = state.slice_mode.next();
         rl.DrawRectangleRec(btn_slice_rec, if (hover_slice) rl.Color{ .r = 45, .g = 45, .b = 75, .a = 255 } else rl.Color{ .r = 25, .g = 25, .b = 45, .a = 255 });
         rl.DrawRectangleLinesEx(btn_slice_rec, 1.0, rl.Color{ .r = 70, .g = 70, .b = 110, .a = 255 });
         const slice_btn_str = std.fmt.bufPrintZ(&buffer, "[V] View: {s}", .{if (state.slice_mode == .sliced) "Sliced (Z±1)" else "All Z-Levels"}) catch "Slice";
-        rl.DrawText(slice_btn_str, 221, 91, 11, if (state.slice_mode == .sliced) rl.GOLD else rl.SKYBLUE);
+        rl.DrawText(slice_btn_str, 221, 88, 11, if (state.slice_mode == .sliced) rl.GOLD else rl.SKYBLUE);
 
         // Clickable Button: Projection [P]
-        const btn_proj_rec = rl.Rectangle{ .x = 20, .y = 115, .width = 185, .height = 24 };
+        const btn_proj_rec = rl.Rectangle{ .x = 20, .y = 112, .width = 185, .height = 24 };
         const hover_proj = rl.CheckCollisionPointRec(mouse_pos, btn_proj_rec);
         if (hover_proj and is_mouse_clicked) state.projection_mode = state.projection_mode.next();
         rl.DrawRectangleRec(btn_proj_rec, if (hover_proj) rl.Color{ .r = 45, .g = 45, .b = 75, .a = 255 } else rl.Color{ .r = 25, .g = 25, .b = 45, .a = 255 });
         rl.DrawRectangleLinesEx(btn_proj_rec, 1.0, rl.Color{ .r = 70, .g = 70, .b = 110, .a = 255 });
         const proj_btn_str = std.fmt.bufPrintZ(&buffer, "[P] Proj: {s}", .{if (state.projection_mode == .orthographic) "2D Ortho" else "3D Perspective"}) catch "Proj";
-        rl.DrawText(proj_btn_str, 26, 121, 11, rl.WHITE);
+        rl.DrawText(proj_btn_str, 26, 118, 11, rl.WHITE);
 
         // Active Z Slice Stepper and Auto-Focus button
-        const btn_focus_rec = rl.Rectangle{ .x = 215, .y = 115, .width = 190, .height = 24 };
+        const btn_focus_rec = rl.Rectangle{ .x = 215, .y = 112, .width = 190, .height = 24 };
         const hover_focus = rl.CheckCollisionPointRec(mouse_pos, btn_focus_rec);
         if (hover_focus and is_mouse_clicked) state.auto_track_z = true;
         rl.DrawRectangleRec(btn_focus_rec, if (hover_focus) rl.Color{ .r = 45, .g = 45, .b = 75, .a = 255 } else rl.Color{ .r = 25, .g = 25, .b = 45, .a = 255 });
         rl.DrawRectangleLinesEx(btn_focus_rec, 1.0, rl.Color{ .r = 70, .g = 70, .b = 110, .a = 255 });
         const focus_status_str = if (state.auto_track_z) "[F] Z: Swarm-Follow" else "[F] Z: Manual Focus";
-        rl.DrawText(focus_status_str, 221, 121, 11, if (state.auto_track_z) rl.LIME else rl.WHITE);
+        rl.DrawText(focus_status_str, 221, 118, 11, if (state.auto_track_z) rl.LIME else rl.WHITE);
 
         // Stepper for Active Z: [ - ] <Z> [ + ]
         var stepper_z = Stepper{
-            .bounds = .{ .x = 20, .y = 148, .width = 185, .height = 24 },
+            .bounds = .{ .x = 20, .y = 144, .width = 185, .height = 24 },
             .val_ptr = &state.active_z,
             .min_val = bounds.min_z,
             .max_val = bounds.max_z,
@@ -1229,20 +1519,35 @@ pub fn main() !void {
         _ = stepper_z.updateAndDraw(mouse_pos, is_mouse_clicked);
 
         const z_info_str = std.fmt.bufPrintZ(&buffer, "Active Slice: Floor {}", .{state.active_z}) catch "Floor";
-        rl.DrawText(z_info_str, 221, 153, 12, rl.GOLD);
+        rl.DrawText(z_info_str, 221, 149, 12, rl.GOLD);
+
+        // Clickable Button: Map Geometry [M] (Phase 5)
+        const btn_map_rec = rl.Rectangle{ .x = 20, .y = 176, .width = 185, .height = 24 };
+        const hover_map = rl.CheckCollisionPointRec(mouse_pos, btn_map_rec);
+        if (hover_map and is_mouse_clicked) state.show_map_geometry = !state.show_map_geometry;
+        rl.DrawRectangleRec(btn_map_rec, if (hover_map) rl.Color{ .r = 45, .g = 45, .b = 75, .a = 255 } else rl.Color{ .r = 25, .g = 25, .b = 45, .a = 255 });
+        rl.DrawRectangleLinesEx(btn_map_rec, 1.0, rl.Color{ .r = 70, .g = 70, .b = 110, .a = 255 });
+        const map_btn_str = std.fmt.bufPrintZ(&buffer, "[M] Layout: {s}", .{if (state.show_map_geometry) "Visible" else "Hidden"}) catch "Layout";
+        rl.DrawText(map_btn_str, 26, 182, 11, if (state.show_map_geometry) rl.LIME else rl.GRAY);
+
+        const map_info_str = if (is_map_synced)
+            std.fmt.bufPrintZ(&buffer, "DFHack Sync ({} tiles)", .{total_map_tiles}) catch "Synced"
+        else
+            std.fmt.bufPrintZ(&buffer, "Walk Path ({} tiles)", .{total_map_tiles}) catch "Path";
+        rl.DrawText(map_info_str, 221, 182, 11, if (is_map_synced) rl.SKYBLUE else rl.LIGHTGRAY);
 
         // --------------------------------------------------------------------
         // Panel 2: Transfer Function & Hyperparameter Sliders (Mid-Left)
         rl.DrawRectangleRec(ui_rec_tuning, rl.Color{ .r = 15, .g = 15, .b = 25, .a = 235 });
         rl.DrawRectangleLinesEx(ui_rec_tuning, 1.0, rl.Color{ .r = 50, .g = 50, .b = 80, .a = 255 });
 
-        rl.DrawText("TRANSFER FUNCTION & TUNING (Phase 4)", 20, 215, 13, rl.GOLD);
+        rl.DrawText("TRANSFER FUNCTION & TUNING", 20, 242, 12, rl.GOLD);
 
         // Slider 1: Sensitivity kappa
         const kappa_lbl = std.fmt.bufPrintZ(&buffer, "Sensitivity (κ): {d:.2}", .{state.transfer_kappa}) catch "κ";
-        rl.DrawText(kappa_lbl, 20, 237, 11, rl.WHITE);
+        rl.DrawText(kappa_lbl, 20, 260, 11, rl.WHITE);
         var slider_kappa = Slider{
-            .bounds = .{ .x = 20, .y = 253, .width = 240, .height = 14 },
+            .bounds = .{ .x = 20, .y = 274, .width = 240, .height = 13 },
             .min_val = 0.1,
             .max_val = 5.0,
             .val_ptr = &state.transfer_kappa,
@@ -1251,14 +1556,14 @@ pub fn main() !void {
         _ = slider_kappa.updateAndDraw(mouse_pos, is_mouse_down);
 
         // Live Mini Transfer Curve Preview Box: alpha(D) = 1 - exp(-kappa * D)
-        const curve_rec = rl.Rectangle{ .x = 275, .y = 237, .width = 130, .height = 55 };
+        const curve_rec = rl.Rectangle{ .x = 275, .y = 260, .width = 130, .height = 50 };
         ui_mod.drawTransferCurvePreview(curve_rec, state.transfer_kappa);
 
         // Slider 2: Decay Lambda
         const lambda_lbl = std.fmt.bufPrintZ(&buffer, "Decay Rate (λ): {d:.3}", .{lambda_val}) catch "λ";
-        rl.DrawText(lambda_lbl, 20, 277, 11, rl.WHITE);
+        rl.DrawText(lambda_lbl, 20, 296, 11, rl.WHITE);
         var slider_lambda = Slider{
-            .bounds = .{ .x = 20, .y = 293, .width = 240, .height = 14 },
+            .bounds = .{ .x = 20, .y = 310, .width = 240, .height = 13 },
             .min_val = 0.005,
             .max_val = 0.20,
             .val_ptr = &lambda_val,
@@ -1272,9 +1577,9 @@ pub fn main() !void {
 
         // Slider 3: Kernel Bandwidth r
         const bw_lbl = std.fmt.bufPrintZ(&buffer, "Kernel Bandwidth (r): {d:.1} voxels", .{bandwidth_val}) catch "r";
-        rl.DrawText(bw_lbl, 20, 317, 11, rl.WHITE);
+        rl.DrawText(bw_lbl, 20, 332, 11, rl.WHITE);
         var slider_bw = Slider{
-            .bounds = .{ .x = 20, .y = 333, .width = 385, .height = 14 },
+            .bounds = .{ .x = 20, .y = 346, .width = 385, .height = 13 },
             .min_val = 1.0,
             .max_val = 8.0,
             .val_ptr = &bandwidth_val,
@@ -1288,9 +1593,9 @@ pub fn main() !void {
 
         // Slider 4: Z-Axis Spacing Multiplier
         const zs_lbl = std.fmt.bufPrintZ(&buffer, "Z-Axis Spacing: {d:.1}x", .{state.z_spacing}) catch "Z-Spacing";
-        rl.DrawText(zs_lbl, 20, 357, 11, rl.WHITE);
+        rl.DrawText(zs_lbl, 20, 368, 11, rl.WHITE);
         var slider_zs = Slider{
-            .bounds = .{ .x = 20, .y = 373, .width = 385, .height = 14 },
+            .bounds = .{ .x = 20, .y = 382, .width = 385, .height = 13 },
             .min_val = 1.0,
             .max_val = 15.0,
             .val_ptr = &state.z_spacing,
@@ -1303,9 +1608,9 @@ pub fn main() !void {
         const z_range_min: f32 = @floatFromInt(bounds.min_z);
         const z_range_max: f32 = @floatFromInt(@max(bounds.min_z + 1, bounds.max_z));
         const z_slider_lbl = std.fmt.bufPrintZ(&buffer, "Floor Navigation: Z={}", .{state.active_z}) catch "Z Nav";
-        rl.DrawText(z_slider_lbl, 20, 397, 11, rl.WHITE);
+        rl.DrawText(z_slider_lbl, 20, 404, 11, rl.WHITE);
         var slider_active_z = Slider{
-            .bounds = .{ .x = 20, .y = 413, .width = 385, .height = 14 },
+            .bounds = .{ .x = 20, .y = 418, .width = 385, .height = 13 },
             .min_val = z_range_min,
             .max_val = z_range_max,
             .val_ptr = &active_z_f32,
@@ -1317,40 +1622,41 @@ pub fn main() !void {
         }
 
         const ghost_text = "Vertical Ghosting: 25% opacity on Z-1 and Z+1 exposes stair shafts.";
-        rl.DrawText(ghost_text, 20, 435, 10, rl.SKYBLUE);
+        rl.DrawText(ghost_text, 20, 442, 10, rl.SKYBLUE);
 
         // --------------------------------------------------------------------
         // Panel 3: Keyboard Controls & Shortcuts Legend (Bottom-Left)
         rl.DrawRectangleRec(ui_rec_controls, rl.Color{ .r = 15, .g = 15, .b = 25, .a = 235 });
         rl.DrawRectangleLinesEx(ui_rec_controls, 1.0, rl.Color{ .r = 50, .g = 50, .b = 80, .a = 255 });
 
-        rl.DrawText("CONTROLS & SHORTCUTS:", 20, 475, 12, rl.GOLD);
-        rl.DrawText("[Left Drag] Orbit 3D  |  [Right Drag] Pan  |  [Wheel] Zoom", 20, 495, 11, rl.LIGHTGRAY);
-        rl.DrawText("[R] Render Style (Batched Quads / Volumetric DVR)", 20, 513, 11, rl.LIGHTGRAY);
-        rl.DrawText("[V] Sliced View (All Z-Levels / Z±1 Vertical Ghosting)", 20, 531, 11, rl.LIGHTGRAY);
-        rl.DrawText("[P] Camera Projection (3D Perspective / 2D Orthographic)", 20, 549, 11, rl.LIGHTGRAY);
-        rl.DrawText("[PgUp / PgDn] Step Active Z  |  [F] Focus Dwarf Floor", 20, 567, 11, rl.LIGHTGRAY);
-        rl.DrawText("[1 / 2] Tune Sensitivity (κ)  |  [3 / 4] Tune Decay (λ)", 20, 585, 11, rl.LIGHTGRAY);
-        rl.DrawText("[5 / 6] Tune Bandwidth (r)    |  [ [ / ] ] Adjust Z Spacing", 20, 603, 11, rl.LIGHTGRAY);
-        rl.DrawText("[H] Heatmap Mode  |  [T] Trails  |  [C] Auto-Center Camera", 20, 621, 11, rl.LIGHTGRAY);
+        rl.DrawText("CONTROLS & SHORTCUTS:", 20, 500, 12, rl.GOLD);
+        rl.DrawText("[Left Drag] Orbit 3D  |  [Right Drag] Pan  |  [Wheel] Zoom", 20, 518, 11, rl.LIGHTGRAY);
+        rl.DrawText("[R] Render Style (Batched Quads / Volumetric DVR)", 20, 534, 11, rl.LIGHTGRAY);
+        rl.DrawText("[V] Sliced View (All Z-Levels / Z±1 Vertical Ghosting)", 20, 550, 11, rl.LIGHTGRAY);
+        rl.DrawText("[P] Camera Projection (3D Perspective / 2D Orthographic)", 20, 566, 11, rl.LIGHTGRAY);
+        rl.DrawText("[PgUp / PgDn] Step Active Z  |  [F] Focus Dwarf Floor", 20, 582, 11, rl.LIGHTGRAY);
+        rl.DrawText("[1 / 2] Tune Sensitivity (κ)  |  [3 / 4] Tune Decay (λ)", 20, 598, 11, rl.LIGHTGRAY);
+        rl.DrawText("[5 / 6] Tune Bandwidth (r)    |  [ [ / ] ] Adjust Z Spacing", 20, 614, 11, rl.LIGHTGRAY);
+        rl.DrawText("[M] Map Geometry  |  [H] Heatmap Mode  |  [T] Trails  |  [C] Center", 20, 630, 11, rl.LIGHTGRAY);
 
         // --------------------------------------------------------------------
         // Panel 4: Heatmap & Activities Legend (Top-Right)
         rl.DrawRectangleRec(ui_rec_legend, rl.Color{ .r = 15, .g = 15, .b = 25, .a = 235 });
         rl.DrawRectangleLinesEx(ui_rec_legend, 1.0, rl.Color{ .r = 50, .g = 50, .b = 80, .a = 255 });
 
-        rl.DrawText("HEATMAP (3D-KDE):", @intFromFloat(ui_rec_legend.x + 10), 20, 12, rl.GOLD);
-        rl.DrawText("#  Transit Hotspot (Orange)", @intFromFloat(ui_rec_legend.x + 10), 38, 11, rl.ORANGE);
-        rl.DrawText("#  Destination Sink (Cyan)", @intFromFloat(ui_rec_legend.x + 10), 54, 11, rl.SKYBLUE);
-        rl.DrawText("|  Stair Shaft Guide (Gold)", @intFromFloat(ui_rec_legend.x + 10), 70, 11, rl.YELLOW);
+        rl.DrawText("HEATMAP (3D-KDE):", @intFromFloat(ui_rec_legend.x + 10), 18, 12, rl.GOLD);
+        rl.DrawText("#  Transit Hotspot (Orange)", @intFromFloat(ui_rec_legend.x + 10), 34, 11, rl.ORANGE);
+        rl.DrawText("#  Destination Sink (Cyan)", @intFromFloat(ui_rec_legend.x + 10), 49, 11, rl.SKYBLUE);
+        rl.DrawText("|  Stair Shaft Guide (Gold)", @intFromFloat(ui_rec_legend.x + 10), 64, 11, rl.YELLOW);
+        rl.DrawText("=  Fortress Layout (Slate)", @intFromFloat(ui_rec_legend.x + 10), 79, 11, rl.Color{ .r = 120, .g = 140, .b = 175, .a = 255 });
 
-        rl.DrawText("ACTIVITIES (Dwarves):", @intFromFloat(ui_rec_legend.x + 10), 92, 12, rl.GOLD);
-        rl.DrawText("o  Idle / No Goal (White)", @intFromFloat(ui_rec_legend.x + 10), 110, 11, rl.WHITE);
-        rl.DrawText("o  Work / Hauling (Orange)", @intFromFloat(ui_rec_legend.x + 10), 126, 11, rl.ORANGE);
-        rl.DrawText("o  Social / Eating (Sky Blue)", @intFromFloat(ui_rec_legend.x + 10), 142, 11, rl.SKYBLUE);
-        rl.DrawText("o  Sleeping / Resting (Lime)", @intFromFloat(ui_rec_legend.x + 10), 158, 11, rl.LIME);
-        rl.DrawText("o  Combat / Danger (Red)", @intFromFloat(ui_rec_legend.x + 10), 174, 11, rl.RED);
+        rl.DrawText("ACTIVITIES (Dwarves):", @intFromFloat(ui_rec_legend.x + 10), 99, 12, rl.GOLD);
+        rl.DrawText("o  Idle / No Goal (White)", @intFromFloat(ui_rec_legend.x + 10), 115, 11, rl.WHITE);
+        rl.DrawText("o  Work / Hauling (Orange)", @intFromFloat(ui_rec_legend.x + 10), 130, 11, rl.ORANGE);
+        rl.DrawText("o  Social / Eating (Sky Blue)", @intFromFloat(ui_rec_legend.x + 10), 145, 11, rl.SKYBLUE);
+        rl.DrawText("o  Sleeping / Resting (Lime)", @intFromFloat(ui_rec_legend.x + 10), 160, 11, rl.LIME);
+        rl.DrawText("o  Combat / Danger (Red)", @intFromFloat(ui_rec_legend.x + 10), 175, 11, rl.RED);
 
-        rl.DrawFPS(@intFromFloat(ui_rec_legend.x + 10), 200);
+        rl.DrawFPS(@intFromFloat(ui_rec_legend.x + 10), 205);
     }
 }

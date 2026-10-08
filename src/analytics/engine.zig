@@ -99,6 +99,38 @@ test "tick: dynamic parameter tuning updates decay rate and bandwidth" {
     try std.testing.expect(after_decay < before_decay * 0.1);
 }
 
+test "tick: batch pruning runs on configured prune_interval" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    try g.setTile(.{ .x = 0, .y = 0, .z = 0 }, .open);
+
+    var e = Engine.init(std.testing.allocator, &g, .{
+        .lambda = 0.5,
+        .decay_interval = 1,
+        .prune_interval = 5,
+        .prune_eps = 0.1,
+    });
+    defer e.deinit();
+
+    const here = Voxel{ .x = 0, .y = 0, .z = 0 };
+    const agents = [_]Agent{.{ .id = 1, .pos = here, .goal = null, .path_resolved = false }};
+
+    try e.tick(&agents, 0);
+    try std.testing.expect(e.dest.count() > 0);
+
+    // Ticks 1 to 4: decay runs, but prune has not fired yet (prune_interval = 5)
+    var t: i64 = 1;
+    while (t < 5) : (t += 1) {
+        try e.tick(&[_]Agent{}, t);
+        try std.testing.expect(e.dest.count() > 0);
+    }
+
+    // Tick 5: density has decayed below 0.1 (0.75 * exp(-2.5) ≈ 0.0615)
+    // and prune_interval threshold is reached (5 - 0 >= 5), so batch prune removes the sub-epsilon node!
+    try e.tick(&[_]Agent{}, 5);
+    try std.testing.expectEqual(@as(usize, 0), e.dest.count());
+}
+
 pub const Config = struct {
     lambda: f32 = 0.05,
     decay_interval: i64 = 1,
@@ -106,6 +138,7 @@ pub const Config = struct {
     stair_penalty: f32 = 2.0,
     arrival_threshold: f32 = 1,
     prune_eps: f32 = 1e-3,
+    prune_interval: i64 = 1, // Batch prune interval in decay cycles
 };
 
 fn cmpAgentId(_: void, a: Agent, b: Agent) bool {
@@ -119,6 +152,7 @@ pub const Engine = struct {
     dest: dn.DensityField,
     cfg: Config,
     last_decay_tick: i64 = 0,
+    last_prune_tick: i64 = 0,
     has_decayed: bool = false,
     dropped_observations: u64 = 0,
     dedup: std.AutoHashMap(u32, Agent),
@@ -167,10 +201,20 @@ pub const Engine = struct {
         self.cfg.bandwidth = bandwidth;
     }
 
+    pub fn setPruneInterval(self: *Engine, interval: i64) void {
+        self.cfg.prune_interval = interval;
+    }
+
+    pub fn pruneNow(self: *Engine) !void {
+        try self.transit.prune(self.cfg.prune_eps);
+        try self.dest.prune(self.cfg.prune_eps);
+    }
+
     pub fn tick(self: *Engine, obs: []const Agent, now: i64) !void {
         // --- Decay phase (research §2.2) ---
         if (!self.has_decayed) {
             self.last_decay_tick = now;
+            self.last_prune_tick = now;
             self.has_decayed = true;
         } else if (now - self.last_decay_tick >= self.cfg.decay_interval) {
             var elapsed = now - self.last_decay_tick;
@@ -178,9 +222,14 @@ pub const Engine = struct {
             const factor = std.math.exp(-self.cfg.lambda * @as(f32, @floatFromInt(elapsed)));
             self.transit.decay(factor);
             self.dest.decay(factor);
-            try self.transit.prune(self.cfg.prune_eps);
-            try self.dest.prune(self.cfg.prune_eps);
             self.last_decay_tick = now;
+
+            // Batch pruning: run prune pass at configured interval (Phase 5 Fort Scale)
+            if (now - self.last_prune_tick >= self.cfg.prune_interval) {
+                try self.transit.prune(self.cfg.prune_eps);
+                try self.dest.prune(self.cfg.prune_eps);
+                self.last_prune_tick = now;
+            }
         }
 
         // --- Dedupe by id (last wins), then sort by id ---
@@ -203,8 +252,7 @@ pub const Engine = struct {
                 .transit => &self.transit,
                 .sink, .blocked => &self.dest,
             };
-            const vds = try self.graph.collectWithinRadius(self.allocator, a.pos, self.cfg.bandwidth);
-            defer self.allocator.free(vds);
+            const vds = try self.graph.collectWithinRadiusBuf(a.pos, self.cfg.bandwidth);
             for (vds) |vd| {
                 const w = dn.epanechnikov(vd.dist / self.cfg.bandwidth);
                 if (w > 0) try field.accumulate(vd.voxel, w);

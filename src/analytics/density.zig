@@ -47,12 +47,17 @@ pub const DensityField = struct {
     }
 
     pub fn prune(self: *DensityField, eps: f32) !void {
+        _ = try self.batchPrune(eps);
+    }
+
+    pub fn batchPrune(self: *DensityField, eps: f32) !usize {
         self.prune_buffer.clearRetainingCapacity();
         var it = self.map.iterator();
         while (it.next()) |e| {
             if (e.value_ptr.* < eps) try self.prune_buffer.append(self.allocator, e.key_ptr.*);
         }
         for (self.prune_buffer.items) |k| _ = self.map.remove(k);
+        return self.prune_buffer.items.len;
     }
 };
 

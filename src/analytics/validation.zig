@@ -130,3 +130,118 @@ test "VALIDATION 1 — Stationary Idle: dest converges (finite), transit ~ 0" {
     try std.testing.expectApproxEqRel(d_a, d_b, 0.02); // converged, not growing
     try std.testing.expectEqual(@as(f32, 0.0), e.transitAt(center)); // no transit for idle
 }
+
+test "VALIDATION 5 — Megafortress Scale: 210 citizens across 50 Z-levels with batch pruning" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+
+    // 1. Construct 50-story megafortress topology (Z = 0..49)
+    // Central staircase column at (0, 0, z) connecting all 50 levels
+    try scn.stairColumn(&g, 0, 0, 0, 49);
+
+    // On each floor z: a 10-voxel hallway from (0, 0, z) to (10, 0, z)
+    var z: i32 = 0;
+    while (z < 50) : (z += 1) {
+        try scn.fillRect(&g, z, 0, 0, 10, 0, .floor);
+    }
+    // Designated meeting halls / rooms at z=10, 20, 30, 40 (y = -2..2 at x = 10)
+    const hall_floors = [_]i32{ 10, 20, 30, 40 };
+    for (hall_floors) |hz| {
+        try scn.fillRect(&g, hz, 10, -2, 10, 2, .floor);
+    }
+
+    var e = Engine.init(std.testing.allocator, &g, .{
+        .lambda = 0.04,
+        .decay_interval = 1,
+        .prune_interval = 5, // Batch pruning every 5 ticks
+        .bandwidth = 3.0,
+        .stair_penalty = 2.0,
+        .prune_eps = 0.02,
+    });
+    defer e.deinit();
+
+    // 2. Synthesize 210 citizens across 50 Z-levels
+    var agents: [210]Agent = undefined;
+    var agent_idx: usize = 0;
+
+    // A. 60 vertical commuters moving between deep mines and high towers
+    var vi: usize = 0;
+    while (vi < 30) : (vi += 1) {
+        const start_z: i32 = @intCast(vi);
+        agents[agent_idx] = .{
+            .id = @intCast(agent_idx + 1),
+            .pos = .{ .x = 0, .y = 0, .z = start_z },
+            .goal = .{ .x = 0, .y = 0, .z = 49 },
+            .path_resolved = true,
+        };
+        agent_idx += 1;
+    }
+    while (vi < 60) : (vi += 1) {
+        const start_z: i32 = @intCast(49 - (vi - 30));
+        agents[agent_idx] = .{
+            .id = @intCast(agent_idx + 1),
+            .pos = .{ .x = 0, .y = 0, .z = start_z },
+            .goal = .{ .x = 0, .y = 0, .z = 0 },
+            .path_resolved = true,
+        };
+        agent_idx += 1;
+    }
+
+    // B. 70 horizontal transit workers distributed across floors 0..49
+    var hi: usize = 0;
+    while (hi < 70) : (hi += 1) {
+        const fz: i32 = @intCast(hi % 50);
+        const fx: i32 = @intCast((hi * 3) % 8 + 1);
+        agents[agent_idx] = .{
+            .id = @intCast(agent_idx + 1),
+            .pos = .{ .x = fx, .y = 0, .z = fz },
+            .goal = .{ .x = 10, .y = 0, .z = fz },
+            .path_resolved = true,
+        };
+        agent_idx += 1;
+    }
+
+    // C. 80 idle / socializing citizens located in meeting halls (sinks)
+    var ii: usize = 0;
+    while (ii < 80) : (ii += 1) {
+        const hz = hall_floors[ii % hall_floors.len];
+        const rem: i32 = @intCast(ii % 5);
+        const hy: i32 = rem - 2;
+        agents[agent_idx] = .{
+            .id = @intCast(agent_idx + 1),
+            .pos = .{ .x = 10, .y = hy, .z = hz },
+            .goal = null,
+            .path_resolved = false,
+        };
+        agent_idx += 1;
+    }
+
+    try std.testing.expectEqual(@as(usize, 210), agent_idx);
+
+    // 3. Run simulation for 60 ticks with batch pruning
+    try scn.runTicks(&e, &agents, 60, 0);
+
+    // 4. Academic & scale verifications:
+    // (a) Zero dropped observations: all 210 citizens safely mapped
+    try std.testing.expectEqual(@as(u64, 0), e.dropped_observations);
+
+    // (b) 50-story vertical shaft continuity: every level z in 0..49 has transit density > 0
+    z = 0;
+    while (z < 50) : (z += 1) {
+        const shaft_v = Voxel{ .x = 0, .y = 0, .z = z };
+        try std.testing.expect(e.transitAt(shaft_v) > 0.0);
+    }
+
+    // (c) Attribution separation: meeting hall idle tiles accumulate DEST (sinks), zero transit
+    for (hall_floors) |hz| {
+        const sink_v = Voxel{ .x = 10, .y = 2, .z = hz };
+        try std.testing.expect(e.destAt(sink_v) > 0.0);
+        try std.testing.expectEqual(@as(f32, 0.0), e.transitAt(sink_v));
+    }
+
+    // (d) Scale stabilization: node counts in transit and dest stay bounded
+    try std.testing.expect(e.transit.count() > 0);
+    try std.testing.expect(e.dest.count() > 0);
+    try std.testing.expect(e.transit.count() < 2000);
+    try std.testing.expect(e.dest.count() < 1000);
+}
