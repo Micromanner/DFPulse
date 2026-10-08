@@ -63,10 +63,11 @@ def send_map_tiles(sock, tiles):
     total = len(tiles)
     print(f"[*] Streaming {total} fortress tiles across multiple floors...")
 
-    for i in range(0, total, chunk_size):
+    # A sync runs from a RESET chunk (flag 1) to a FINAL chunk (flag 2).
+    starts = list(range(0, total, chunk_size)) or [0]
+    for i in starts:
         chunk = tiles[i:i + chunk_size]
-        is_first = (i == 0)
-        flags = 1 if is_first else 0
+        flags = (1 if i == 0 else 0) | (2 if i == starts[-1] else 0)
 
         # Header: 'DFPM' (4s), count (H), flags (H)
         header = struct.pack("<4sHH", b"DFPM", len(chunk), flags)
@@ -81,48 +82,85 @@ def send_map_tiles(sock, tiles):
 
     print(f"[+] Map sync complete: {total} tiles delivered.")
 
+FLAG_HAS_DEST = 0x01
+FLAG_PATH_RESOLVED = 0x02
+DWELL_TICKS = 60  # packets a worker stays at its job site after arriving
+
 class Citizen:
+    """Simulated unit that, like DF, always knows its real path destination."""
+
     def __init__(self, uid, max_floors):
         self.id = uid
         self.max_floors = max_floors
-        # Random initial position
-        self.z = random.randint(0, max_floors - 1)
-        self.x = float(random.randint(0, 15))
-        self.y = 0.0
-        # Behavior type: 0 = commuter, 1 = hall worker, 2 = idle
+        # Behavior type: commuter (stairs), worker (hallway jobs), idle (meeting hall)
         self.role = random.choice(["commuter", "worker", "idle"])
-        self.target_z = random.randint(0, max_floors - 1)
-        self.target_x = float(random.randint(0, 20))
-        self.goal = 0
+        self.dwell = 0
+        if self.role == "idle":
+            hall_floors = list(range(0, max_floors, 10))
+            self.z = random.choice(hall_floors)
+            self.x = float(random.randint(12, 16))
+            self.y = float(random.randint(10, 15))
+            self.dest = None
+            self.goal = 0
+        else:
+            self.z = random.randint(0, max_floors - 1)
+            self.x = float(random.randint(2, 21))
+            self.y = 0.0
+            self.pick_destination()
+
+    def pick_destination(self):
+        if self.role == "commuter":
+            self.goal = 1  # Hauling
+            self.dest = (0, 0, random.randint(0, self.max_floors - 1))
+        else:
+            self.goal = random.choice([2, 5, 8])
+            self.dest = (random.randint(2, 21), 0, self.z)
+
+    def at_dest(self):
+        return (self.dest is not None and int(round(self.x)) == self.dest[0]
+                and int(round(self.y)) == self.dest[1] and self.z == self.dest[2])
 
     def update(self):
-        if self.role == "commuter":
-            # Climb/descend central stairs
-            self.goal = 1 # Hauling/Work
+        if self.role == "idle":
+            # Small jitter inside the meeting hall
+            if random.random() < 0.1:
+                self.x = float(min(16, max(12, round(self.x) + random.choice([-1, 0, 1]))))
+                self.y = float(min(15, max(10, round(self.y) + random.choice([-1, 0, 1]))))
+            return
+
+        if self.at_dest():
+            # Arrived: DF clears the step list but the unit works on site
+            self.dwell += 1
+            if self.dwell >= DWELL_TICKS:
+                self.dwell = 0
+                self.pick_destination()
+            return
+
+        tx, _, tz = self.dest
+        if self.z != tz:
+            # Head for the stair shaft, then climb/descend one level per step
             if abs(self.x) > 0.5:
-                # Move towards stairwell at x=0
                 self.x += -0.2 if self.x > 0 else 0.2
             else:
                 self.x = 0.0
-                if self.z < self.target_z:
-                    self.z += 1
-                elif self.z > self.target_z:
-                    self.z -= 1
-                else:
-                    self.target_z = random.randint(0, self.max_floors - 1)
-        elif self.role == "worker":
-            # Walk back and forth along hallways
-            self.goal = random.choice([2, 5, 8])
-            if abs(self.x - self.target_x) > 0.3:
-                self.x += 0.2 if self.target_x > self.x else -0.2
-            else:
-                self.target_x = float(random.randint(2, 20))
-        else: # idle
-            self.goal = 0 # Idle
-            # Small jitter around meeting hall
-            if random.random() < 0.1:
-                self.x = 14.0 + random.uniform(-1.5, 1.5)
-                self.y = 12.0 + random.uniform(-1.5, 1.5)
+                self.z += 1 if tz > self.z else -1
+        elif abs(self.x - tx) > 0.1:
+            self.x += 0.2 if tx > self.x else -0.2
+            if abs(self.x - tx) < 0.2:
+                self.x = float(tx)
+
+    def pack(self):
+        ix = int(round(self.x))
+        iy = int(round(self.y))
+        if self.dest is None:
+            dx, dy, dz, flags = 0, 0, 0, 0
+        else:
+            dx, dy, dz = self.dest
+            flags = FLAG_HAS_DEST
+            if not self.at_dest():
+                flags |= FLAG_PATH_RESOLVED
+        # <I id, H x, H y, h z, H goal_type, H dest_x, H dest_y, h dest_z, B flags, B reserved>
+        return struct.pack("<IHHhHHHhBB", self.id, ix, iy, self.z, self.goal, dx, dy, dz, flags, 0)
 
 def main():
     parser = argparse.ArgumentParser(description="DFPulse Mock Streamer")
@@ -164,15 +202,13 @@ def main():
                 c.update()
 
             # Pack DFPV payload
-            # Header: 'DFPV' (4s), count (H), reserved (H)
-            header = struct.pack("<4sHH", b"DFPV", len(citizens), 0)
+            # Header: 'DFPV' (4s), count (H), reserved (H), DF game tick (I)
+            # (DFHack streams every 3 game ticks)
+            header = struct.pack("<4sHHI", b"DFPV", len(citizens), 0, tick * 3)
             body = bytearray()
 
             for c in citizens:
-                ix = int(round(c.x))
-                iy = int(round(c.y))
-                iz = int(c.z)
-                body.extend(struct.pack("<IHHhH", c.id, ix, iy, iz, c.goal))
+                body.extend(c.pack())
 
             s.sendall(header + body)
             tick += 1

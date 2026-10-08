@@ -23,9 +23,12 @@ fn copyScript(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerr
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{
-        .preferred_optimize_mode = .ReleaseFast,
-    });
+    // A plain `zig build` must produce the fast visualizer (Debug collapses at
+    // fort scale), while tests keep Debug safety checks unless overridden.
+    // (standardOptimizeOption's preferred mode only applies with -Drelease.)
+    const optimize_override = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size");
+    const optimize = optimize_override orelse .ReleaseFast;
+    const test_optimize = optimize_override orelse .Debug;
 
     const exe = b.addExecutable(.{
         .name = "DFPulse",
@@ -120,7 +123,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/analytics/tests.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = test_optimize,
         }),
     });
     const run_analytics_tests = b.addRunArtifact(analytics_tests);

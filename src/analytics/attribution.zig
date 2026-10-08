@@ -36,6 +36,14 @@ test "route: unresolved goal, or goal not in graph => blocked" {
     try std.testing.expectEqual(Motion.blocked, try route(&g, std.testing.allocator, offgraph, 1.0));
 }
 
+test "route: arrived at goal with an emptied path => sink, not blocked" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    try line(&g, 0, 5);
+    const arrived = Agent{ .id = 1, .pos = .{ .x = 5, .y = 0, .z = 0 }, .goal = .{ .x = 5, .y = 0, .z = 0 }, .path_resolved = false };
+    try std.testing.expectEqual(Motion.sink, try route(&g, std.testing.allocator, arrived, 1.0));
+}
+
 pub const Agent = struct {
     id: u32,
     pos: Voxel,
@@ -52,8 +60,9 @@ pub fn route(
     arrival_threshold: f32,
 ) !Motion {
     const goal = agent.goal orelse return .sink;
+    // Arrival wins over path state: DF clears the step list once a unit reaches its goal.
+    if (try graph.withinNetworkDistance(allocator, agent.pos, goal, arrival_threshold)) return .sink;
     if (!graph.isWalkable(goal)) return .blocked;
     if (!agent.path_resolved) return .blocked;
-    if (try graph.withinNetworkDistance(allocator, agent.pos, goal, arrival_threshold)) return .sink;
     return .transit;
 }

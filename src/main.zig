@@ -39,9 +39,35 @@ fn closeSocket(s: Socket) void {
     }
 }
 
+/// Ends a session whose thread may be blocked in recv(), then joins it.
+/// Windows: shutdown() does not wake a blocking recv() until SO_RCVTIMEO
+/// expires, but closesocket() cancels it (WSAEINTR). The handle cannot be
+/// reused while we join, because networkThread is the only creator of sockets.
+/// POSIX: shutdown() wakes recv(); close() only after the thread is done.
+fn endSession(s: Socket, thread: std.Thread) void {
+    if (is_windows) {
+        closeSocket(s);
+        thread.join();
+    } else {
+        _ = c.shutdown(s, c.SHUT_RDWR);
+        thread.join();
+        closeSocket(s);
+    }
+}
+
 const PORT = 5005;
 const MAX_TRAIL_LENGTH = 15;
 const SMOOTH_FACTOR: f32 = 12.0; // Decay rate for frame-independent lerp
+
+// DFPV unit record: <u32 id, u16 x, u16 y, i16 z, u16 goal_type,
+//                    u16 dest_x, u16 dest_y, i16 dest_z, u8 flags, u8 reserved>
+const UNIT_RECORD_SIZE: usize = 20;
+const UNIT_FLAG_HAS_DEST: u8 = 0x01;
+const UNIT_FLAG_PATH_RESOLVED: u8 = 0x02;
+
+// DFPM header flags: a map sync is a run of chunks from RESET to FINAL.
+const MAP_FLAG_RESET: u16 = 0x0001;
+const MAP_FLAG_FINAL: u16 = 0x0002;
 
 // Goal categories color mapping
 fn getGoalColor(goal_id: u16) rl.Color {
@@ -64,11 +90,6 @@ const Dwarf = struct {
     trail: [MAX_TRAIL_LENGTH]rl.Vector3,
     trail_count: usize,
     trail_index: usize,
-    last_v: Voxel,
-    heading_dx: i32 = 0,
-    heading_dy: i32 = 0,
-    heading_dz: i32 = 0,
-    stationary_ticks: u32 = 0,
 
     pub fn update(self: *Dwarf, dt: f32) void {
         // Smoothly interpolate current position toward target position using frame delta time
@@ -234,13 +255,16 @@ const AppState = struct {
     show_trails: bool,
     z_spacing: f32, // Vertical scale factor
     camera_auto_center: bool,
-    current_tick: i64,
     // Phase 5: Map Geometry & Fort Scale
     has_synced_map: bool,
     synced_map_tiles: usize,
     show_map_geometry: bool,
     // Reusable buffers to avoid allocations in network ingestion:
     agent_batch: std.ArrayList(Agent),
+    // Map sync in progress, owned by the network thread (no lock needed);
+    // swapped into the navgraph only once complete, so readers never see a
+    // half-synced map.
+    map_staging: std.AutoHashMap(Voxel, navgraph.TileKind),
 
     pub fn init(allocator: std.mem.Allocator) !AppState {
         const graph = try allocator.create(NavGraph);
@@ -252,9 +276,9 @@ const AppState = struct {
             .dwarfs = std.AutoHashMap(u32, Dwarf).init(allocator),
             .navgraph = graph,
             .engine = Engine.init(allocator, graph, .{
-                .lambda = 0.04,
+                .lambda = 0.013, // per DF game tick (half-life ~53 ticks)
                 .decay_interval = 1,
-                .prune_interval = 5, // Batch pruning every 5 ticks for rock-solid 60 FPS
+                .prune_interval = 15, // Batch pruning every 15 game ticks (~5 packets)
                 .bandwidth = 3.0,
                 .stair_penalty = 2.0,
                 .arrival_threshold = 1.0,
@@ -271,11 +295,11 @@ const AppState = struct {
             .show_trails = true,
             .z_spacing = 6.0,
             .camera_auto_center = true,
-            .current_tick = 0,
             .has_synced_map = false,
             .synced_map_tiles = 0,
             .show_map_geometry = true,
             .agent_batch = .empty,
+            .map_staging = std.AutoHashMap(Voxel, navgraph.TileKind).init(allocator),
         };
     }
 
@@ -285,17 +309,18 @@ const AppState = struct {
         self.navgraph.deinit();
         self.allocator.destroy(self.navgraph);
         self.agent_batch.deinit(self.allocator);
+        self.map_staging.deinit();
     }
 
-    pub fn updateDwarf(self: *AppState, id: u32, x: f32, y: f32, z: f32, goal: u16) !Agent {
-        const curr_v = Voxel{
-            .x = @intFromFloat(x),
-            .y = @intFromFloat(y),
-            .z = @intFromFloat(z),
-        };
+    /// Records a unit observation for rendering and returns it as an analytics
+    /// agent. `dest` is DF's own path destination (`unit.path.dest`), so
+    /// transit/sink attribution uses real intent, not inferred motion.
+    pub fn updateDwarf(self: *AppState, id: u32, pos: Voxel, goal: u16, dest: ?Voxel, path_resolved: bool) !Agent {
+        const x: f32 = @floatFromInt(pos.x);
+        const y: f32 = @floatFromInt(pos.y);
+        const z: f32 = @floatFromInt(pos.z);
 
         const entry = try self.dwarfs.getOrPut(id);
-
         if (!entry.found_existing) {
             entry.value_ptr.* = Dwarf{
                 .id = id,
@@ -306,125 +331,15 @@ const AppState = struct {
                 .trail = undefined,
                 .trail_count = 0,
                 .trail_index = 0,
-                .last_v = curr_v,
-                .heading_dx = 0,
-                .heading_dy = 0,
-                .heading_dz = 0,
-                .stationary_ticks = 0,
             };
-            if (!self.navgraph.isWalkable(curr_v)) {
-                try self.navgraph.setTile(curr_v, .floor);
-            }
         } else {
             const dwarf = entry.value_ptr;
             dwarf.target_pos = .{ .x = x, .y = y, .z = z };
             dwarf.goal = goal;
             dwarf.active = true;
-
-            if (!Voxel.eql(dwarf.last_v, curr_v)) {
-                const dx = curr_v.x - dwarf.last_v.x;
-                const dy = curr_v.y - dwarf.last_v.y;
-                const dz = curr_v.z - dwarf.last_v.z;
-                if (dx != 0 or dy != 0 or dz != 0) {
-                    dwarf.heading_dx = std.math.clamp(dx, -1, 1);
-                    dwarf.heading_dy = std.math.clamp(dy, -1, 1);
-                    dwarf.heading_dz = std.math.clamp(dz, -1, 1);
-                }
-                dwarf.stationary_ticks = 0;
-
-                // Infer navigation topology on vertical or horizontal movement
-                if (dwarf.last_v.z != curr_v.z) {
-                    if (!self.has_synced_map or !self.navgraph.isWalkable(dwarf.last_v)) {
-                        try self.navgraph.setTile(dwarf.last_v, .updown_stair);
-                    }
-                    if (!self.has_synced_map or !self.navgraph.isWalkable(curr_v)) {
-                        try self.navgraph.setTile(curr_v, .updown_stair);
-                    }
-                } else if (!self.navgraph.isWalkable(curr_v)) {
-                    try self.navgraph.setTile(curr_v, .floor);
-                }
-                dwarf.last_v = curr_v;
-            } else {
-                dwarf.stationary_ticks += 1;
-                if (!self.navgraph.isWalkable(curr_v)) {
-                    try self.navgraph.setTile(curr_v, .floor);
-                }
-            }
         }
 
-        const dwarf = entry.value_ptr;
-
-        // Determine agent transit vs destination motion:
-        // A dwarf is in Transit if:
-        // 1. They have an active goal (goal != 0)
-        // 2. They have not been stationary at this voxel for >= 20 ticks (avoids per-packet flip-flop while walking)
-        // 3. They have a known travel heading
-        const is_in_transit = (goal != 0) and (dwarf.stationary_ticks < 20) and
-            (dwarf.heading_dx != 0 or dwarf.heading_dy != 0 or dwarf.heading_dz != 0);
-
-        var chosen_goal: ?Voxel = null;
-
-        if (is_in_transit) {
-            if (dwarf.heading_dz != 0) {
-                const stair_goal = Voxel{
-                    .x = curr_v.x,
-                    .y = curr_v.y,
-                    .z = curr_v.z + dwarf.heading_dz,
-                };
-                if (!self.has_synced_map and !self.navgraph.isWalkable(stair_goal)) {
-                    try self.navgraph.setTile(stair_goal, .updown_stair);
-                }
-                if (self.navgraph.isWalkable(stair_goal)) {
-                    chosen_goal = stair_goal;
-                }
-            } else if (dwarf.heading_dx != 0 or dwarf.heading_dy != 0) {
-                const goal2 = Voxel{
-                    .x = curr_v.x + dwarf.heading_dx * 2,
-                    .y = curr_v.y + dwarf.heading_dy * 2,
-                    .z = curr_v.z,
-                };
-                if (!self.has_synced_map and !self.navgraph.isWalkable(goal2)) {
-                    try self.navgraph.setTile(goal2, .floor);
-                }
-
-                if (self.navgraph.isWalkable(goal2)) {
-                    chosen_goal = goal2;
-                } else {
-                    // Forward step hits a wall/corner: check around corner from step 1
-                    const step1 = Voxel{
-                        .x = curr_v.x + dwarf.heading_dx,
-                        .y = curr_v.y + dwarf.heading_dy,
-                        .z = curr_v.z,
-                    };
-                    if (self.navgraph.isWalkable(step1)) {
-                        var nbuf: [6]navgraph.Neighbor = undefined;
-                        const ns = self.navgraph.neighbors(step1, &nbuf);
-                        for (ns) |nb| {
-                            if (!Voxel.eql(nb.voxel, curr_v) and self.navgraph.isWalkable(nb.voxel)) {
-                                chosen_goal = nb.voxel;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (chosen_goal) |gv| {
-            return Agent{
-                .id = id,
-                .pos = curr_v,
-                .goal = gv,
-                .path_resolved = true,
-            };
-        } else {
-            return Agent{
-                .id = id,
-                .pos = curr_v,
-                .goal = null,
-                .path_resolved = false,
-            };
-        }
+        return .{ .id = id, .pos = pos, .goal = dest, .path_resolved = path_resolved };
     }
 };
 
@@ -444,10 +359,11 @@ fn networkThread(state: *AppState) void {
     hints.ai_family = c.AF_INET;
     hints.ai_socktype = c.SOCK_STREAM;
     hints.ai_protocol = c.IPPROTO_TCP;
-    hints.ai_flags = c.AI_PASSIVE;
 
     var result: ?*c.addrinfo = null;
-    if (c.getaddrinfo(null, "5005", &hints, &result) != 0) {
+    // Loopback only: DFHack runs on this machine, and binding all interfaces
+    // would expose the port to the LAN (and trigger a firewall prompt).
+    if (c.getaddrinfo("127.0.0.1", "5005", &hints, &result) != 0) {
         std.log.err("getaddrinfo failed", .{});
         return;
     }
@@ -460,8 +376,12 @@ fn networkThread(state: *AppState) void {
     }
     defer closeSocket(listenSocket);
 
+    // Windows SO_REUSEADDR lets a second DFPulse bind the same port silently
+    // (DFHack then connects to either one); SO_EXCLUSIVEADDRUSE makes it fail.
+    // On POSIX, SO_REUSEADDR only permits rebinding over TIME_WAIT.
     var optval: c_int = 1;
-    _ = c.setsockopt(listenSocket, c.SOL_SOCKET, c.SO_REUSEADDR, @ptrCast(&optval), @sizeOf(c_int));
+    const bind_opt: c_int = if (is_windows) ~@as(c_int, c.SO_REUSEADDR) else c.SO_REUSEADDR; // ~SO_REUSEADDR == SO_EXCLUSIVEADDRUSE
+    _ = c.setsockopt(listenSocket, c.SOL_SOCKET, bind_opt, @ptrCast(&optval), @sizeOf(c_int));
 
     if (c.bind(listenSocket, result.?.ai_addr, @intCast(result.?.ai_addrlen)) == socket_error) {
         std.log.err("bind failed", .{});
@@ -475,11 +395,24 @@ fn networkThread(state: *AppState) void {
 
     std.log.info("Server listening on 127.0.0.1:{}", .{PORT});
 
+    // Newest connection wins: a reconnecting DFHack must never queue behind a
+    // stale session (the 5 s receive timeout tolerates paused games, so a
+    // half-dead peer would otherwise hold the only slot forever).
+    // This thread owns every client handle (see endSession).
+    var session: ?struct { socket: Socket, thread: std.Thread } = null;
+    defer if (session) |old| endSession(old.socket, old.thread);
+
     while (true) {
         const clientSocket = c.accept(listenSocket, null, null);
         if (clientSocket == invalid_socket) {
             std.log.err("accept failed", .{});
             continue;
+        }
+
+        if (session) |old| {
+            std.log.info("New client connected; replacing the current session.", .{});
+            endSession(old.socket, old.thread);
+            session = null;
         }
 
         std.log.info("Client connected!", .{});
@@ -493,17 +426,26 @@ fn networkThread(state: *AppState) void {
             _ = c.setsockopt(clientSocket, c.SOL_SOCKET, c.SO_RCVTIMEO, @ptrCast(&tv), @sizeOf(c.timeval));
         }
 
-        handleClient(clientSocket, state) catch |err| {
-            std.log.err("Error handling client stream: {}", .{err});
+        const thread = std.Thread.spawn(.{}, serveClient, .{ clientSocket, state }) catch |err| {
+            std.log.err("Failed to start client session: {}", .{err});
+            closeSocket(clientSocket);
+            continue;
         };
-        closeSocket(clientSocket);
-        std.log.info("Client disconnected.", .{});
+        session = .{ .socket = clientSocket, .thread = thread };
     }
+}
+
+/// Session thread body. Does not close `socket`; networkThread owns the handle.
+fn serveClient(socket: Socket, state: *AppState) void {
+    handleClient(socket, state) catch |err| {
+        std.log.err("Error handling client stream: {}", .{err});
+    };
+    std.log.info("Client disconnected.", .{});
 }
 
 fn handleClient(socket: Socket, state: *AppState) !void {
     var header: [8]u8 = undefined;
-    var payload_buf: [65536]u8 = undefined; // Up to 5,461 units (12B each)
+    var payload_buf: [65536]u8 = undefined; // Up to 3,276 units (20B each)
 
     while (true) {
         // 1. Read header (outside of mutex lock)
@@ -539,8 +481,10 @@ fn handleClient(socket: Socket, state: *AppState) !void {
 
         const count = std.mem.readInt(u16, header[4..6], .little);
         const flags_or_reserved = std.mem.readInt(u16, header[6..8], .little);
-        const item_size: usize = if (is_unit_packet) 12 else 8;
-        const total_body_bytes: usize = @as(usize, count) * item_size;
+        // DFPV body: u32 DF game tick, then `count` unit records.
+        const item_size: usize = if (is_unit_packet) UNIT_RECORD_SIZE else 8;
+        const prefix_size: usize = if (is_unit_packet) 4 else 0;
+        const total_body_bytes: usize = prefix_size + @as(usize, count) * item_size;
 
         if (total_body_bytes > payload_buf.len) {
             std.log.err("Item count {} exceeds payload buffer size", .{count});
@@ -577,31 +521,38 @@ fn handleClient(socket: Socket, state: *AppState) !void {
 
             state.agent_batch.clearRetainingCapacity();
 
-            var offset: usize = 0;
+            const game_tick = std.mem.readInt(u32, payload_buf[0..4], .little);
+
+            var offset: usize = 4;
             var i: u16 = 0;
             while (i < count) : (i += 1) {
-                const u_slice = payload_buf[offset .. offset + 12];
+                const u_slice = payload_buf[offset .. offset + UNIT_RECORD_SIZE];
                 const id = std.mem.readInt(u32, u_slice[0..4], .little);
-                const x = std.mem.readInt(u16, u_slice[4..6], .little);
-                const y = std.mem.readInt(u16, u_slice[6..8], .little);
-                const z = std.mem.readInt(i16, u_slice[8..10], .little);
+                const pos = Voxel{
+                    .x = std.mem.readInt(u16, u_slice[4..6], .little),
+                    .y = std.mem.readInt(u16, u_slice[6..8], .little),
+                    .z = std.mem.readInt(i16, u_slice[8..10], .little),
+                };
                 const goal = std.mem.readInt(u16, u_slice[10..12], .little);
-                offset += 12;
+                const flags = u_slice[18];
+                const dest: ?Voxel = if ((flags & UNIT_FLAG_HAS_DEST) != 0) .{
+                    .x = std.mem.readInt(u16, u_slice[12..14], .little),
+                    .y = std.mem.readInt(u16, u_slice[14..16], .little),
+                    .z = std.mem.readInt(i16, u_slice[16..18], .little),
+                } else null;
+                const path_resolved = (flags & UNIT_FLAG_PATH_RESOLVED) != 0;
+                offset += UNIT_RECORD_SIZE;
 
-                const agent = try state.updateDwarf(id, @floatFromInt(x), @floatFromInt(y), @floatFromInt(z), goal);
+                const agent = try state.updateDwarf(id, pos, goal, dest, path_resolved);
                 try state.agent_batch.append(state.allocator, agent);
             }
 
-            state.current_tick += 1;
-            try state.engine.tick(state.agent_batch.items, state.current_tick);
+            // Decay runs on DF game time, so lambda is independent of the stream rate.
+            try state.engine.tick(state.agent_batch.items, game_tick);
         } else {
             // --- FORTRESS MAP GEOMETRY TILES (DFPM) ---
-            state.mutex.lock();
-            defer state.mutex.unlock();
-
-            // Flag 0x0001: Clear existing navgraph tiles before sync
-            if ((flags_or_reserved & 0x0001) != 0) {
-                state.navgraph.clear();
+            if ((flags_or_reserved & MAP_FLAG_RESET) != 0) {
+                state.map_staging.clearRetainingCapacity();
             }
 
             var offset: usize = 0;
@@ -622,16 +573,17 @@ fn handleClient(socket: Socket, state: *AppState) !void {
                 };
 
                 if (navgraph.TileKind.fromInt(kind_raw)) |kind| {
-                    if (kind != .solid) {
-                        try state.navgraph.setTile(v, kind);
-                    } else {
-                        _ = state.navgraph.tiles.remove(v);
-                    }
+                    if (kind != .solid) try state.map_staging.put(v, kind);
                 }
             }
 
-            state.has_synced_map = true;
-            state.synced_map_tiles = state.navgraph.count();
+            if ((flags_or_reserved & MAP_FLAG_FINAL) != 0) {
+                state.mutex.lock();
+                defer state.mutex.unlock();
+                std.mem.swap(std.AutoHashMap(Voxel, navgraph.TileKind), &state.navgraph.tiles, &state.map_staging);
+                state.has_synced_map = true;
+                state.synced_map_tiles = state.navgraph.count();
+            }
         }
     }
 }
@@ -839,13 +791,13 @@ pub fn main() !void {
 
         // Decay tuning
         if (rl.IsKeyPressed(rl.KEY_THREE)) {
-            lambda_val = @max(0.005, lambda_val - 0.005);
+            lambda_val = @max(0.002, lambda_val - 0.002);
             state.mutex.lock();
             state.engine.setLambda(lambda_val);
             state.mutex.unlock();
         }
         if (rl.IsKeyPressed(rl.KEY_FOUR)) {
-            lambda_val = @min(0.20, lambda_val + 0.005);
+            lambda_val = @min(0.07, lambda_val + 0.002);
             state.mutex.lock();
             state.engine.setLambda(lambda_val);
             state.mutex.unlock();
@@ -1560,12 +1512,12 @@ pub fn main() !void {
         ui_mod.drawTransferCurvePreview(curve_rec, state.transfer_kappa);
 
         // Slider 2: Decay Lambda
-        const lambda_lbl = std.fmt.bufPrintZ(&buffer, "Decay Rate (λ): {d:.3}", .{lambda_val}) catch "λ";
+        const lambda_lbl = std.fmt.bufPrintZ(&buffer, "Decay Rate (λ/tick): {d:.4}", .{lambda_val}) catch "λ";
         rl.DrawText(lambda_lbl, 20, 296, 11, rl.WHITE);
         var slider_lambda = Slider{
             .bounds = .{ .x = 20, .y = 310, .width = 240, .height = 13 },
-            .min_val = 0.005,
-            .max_val = 0.20,
+            .min_val = 0.002,
+            .max_val = 0.07,
             .val_ptr = &lambda_val,
             .label = "Decay Rate",
         };

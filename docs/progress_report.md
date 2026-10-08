@@ -58,7 +58,7 @@ flowchart TD
     end
 
     subgraph Network ["Loopback Socket (TCP 127.0.0.1:5005)"]
-        DFPV["DFPV Packets (12B/unit @ 33Hz)"]
+        DFPV["DFPV Packets (u32 game tick + 20B/unit incl. path dest @ 33Hz)"]
         DFPM["DFPM Packets (8B/tile in 4K chunks)"]
         SP --> DFPV
         SP --> DFPM

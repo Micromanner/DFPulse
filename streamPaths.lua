@@ -9,6 +9,10 @@ local modId = "streamPaths"
 local client = nil
 local last_connect_attempt = 0
 local CONNECT_INTERVAL = 5 -- seconds
+-- 2 s send timeout. DFHack's socket:setTimeout() stores a timeval in
+-- SO_SNDTIMEO, which Windows reads as a DWORD of *milliseconds* (tv_sec only),
+-- so the seconds argument must be given in ms there.
+local SEND_TIMEOUT_SEC = dfhack.getOSType() == 'windows' and 2000 or 2
 local map_synced = false
 
 enabled = enabled or false
@@ -18,7 +22,8 @@ function isEnabled()
 end
 
 -- Map DFHack tiletype to DFPulse TileKind:
--- 0: solid, 1: floor, 2: open, 3: up_stair, 4: down_stair, 5: updown_stair, 6: ramp
+-- 0: solid, 1: floor, 3: up_stair, 4: down_stair, 5: updown_stair, 6: ramp
+-- Open space (EMPTY, RAMP_TOP) is air, not standable ground, so it stays solid (0).
 local function tiletype_to_kind(tt)
     if not tt then return 0 end
     local shape = df.tiletype.attrs[tt].shape
@@ -31,8 +36,6 @@ local function tiletype_to_kind(tt)
        shape == df.tiletype_shape.BRANCH or
        shape == df.tiletype_shape.TRUNK_BRANCH then
         return 1 -- floor
-    elseif shape == df.tiletype_shape.EMPTY then
-        return 2 -- open
     elseif shape == df.tiletype_shape.STAIR_UP then
         return 3 -- up_stair
     elseif shape == df.tiletype_shape.STAIR_DOWN then
@@ -46,40 +49,47 @@ local function tiletype_to_kind(tt)
     end
 end
 
--- Sends a chunk of up to 4,000 tiles over DFPM protocol
-local function send_map_chunk(tiles, is_reset)
-    if not client or #tiles == 0 then return end
-    local flags = is_reset and 1 or 0
-    local success, header = pcall(string.pack, "<c4I2I2", "DFPM", #tiles, flags)
-    if not success then return end
-
-    local payload = header .. table.concat(tiles)
+-- Sends a whole payload or drops the connection. DFHack's client:send()
+-- reports neither partial writes nor success, so the socket is kept blocking
+-- (bounded by a send timeout) and any exception ends the session cleanly.
+local function send_or_disconnect(payload, what)
+    if not client then return false end
     local send_ok, err = pcall(function()
         client:send(payload)
     end)
-    if not send_ok then
-        dfhack.printerr("streamPaths: failed to send map chunk: " .. tostring(err))
-        client:close()
-        client = nil
-        map_synced = false
-    end
+    if send_ok then return true end
+
+    dfhack.printerr("streamPaths: failed to send " .. what .. ": " .. tostring(err))
+    pcall(function() client:close() end)
+    client = nil
+    map_synced = false
+    return false
+end
+
+-- Sends a chunk of up to 4,000 tiles over DFPM protocol. A sync runs from a
+-- RESET chunk (flag 1) to a FINAL chunk (flag 2); the visualizer swaps the new
+-- map in only on FINAL, so it never shows or paths on a half-synced map.
+local function send_map_chunk(tiles, is_reset, is_final)
+    local flags = (is_reset and 1 or 0) | (is_final and 2 or 0)
+    local header = string.pack("<c4I2I2", "DFPM", #tiles, flags)
+    return send_or_disconnect(header .. table.concat(tiles), "map chunk")
 end
 
 -- Scans revealed fortress map blocks and streams them to the visualizer
-local function scan_and_stream_map(full_reset)
-    if not client then return 0 end
+local function scan_and_stream_map()
+    if not client then return nil end
 
     local map = df.global.world.map
     if not map or not map.map_blocks then return 0 end
 
     local tile_batch = {}
     local total_tiles = 0
-    local is_first_chunk = full_reset
+    local is_first_chunk = true -- first chunk resets the visualizer's graph
 
     local scan_ok, scan_err = pcall(function()
         for i = 0, #map.map_blocks - 1 do
             local block = map.map_blocks[i]
-            if block and (block.flags.designated or not block.flags.hidden) then
+            if block then -- revealed-ness is checked per tile (des.hidden) below
                 local bx = block.map_pos.x
                 local by = block.map_pos.y
                 local bz = block.map_pos.z
@@ -100,7 +110,9 @@ local function scan_and_stream_map(full_reset)
                                     table.insert(tile_batch, packed)
                                     total_tiles = total_tiles + 1
                                     if #tile_batch >= 4000 then
-                                        send_map_chunk(tile_batch, is_first_chunk)
+                                        if not send_map_chunk(tile_batch, is_first_chunk, false) then
+                                            error("connection lost", 0)
+                                        end
                                         tile_batch = {}
                                         is_first_chunk = false
                                     end
@@ -114,12 +126,13 @@ local function scan_and_stream_map(full_reset)
     end)
 
     if not scan_ok then
-        dfhack.printerr("streamPaths: error during map scan: " .. tostring(scan_err))
-        return total_tiles
+        dfhack.printerr("streamPaths: map sync aborted: " .. tostring(scan_err))
+        return nil
     end
 
-    if #tile_batch > 0 then
-        send_map_chunk(tile_batch, is_first_chunk)
+    -- Always close the sync with a FINAL chunk (possibly empty).
+    if not send_map_chunk(tile_batch, is_first_chunk, true) then
+        return nil
     end
 
     map_synced = true
@@ -146,15 +159,20 @@ local function ensure_connected()
         return false
     end
 
-    conn:setTimeout(0, 100) -- 100ms timeout for safety
+    -- Blocking sends so large map chunks are written in full; the timeout
+    -- bounds how long DF can stall if the visualizer stops reading.
+    conn:setBlocking()
+    conn:setTimeout(SEND_TIMEOUT_SEC, 0)
     client = conn
     map_synced = false
     dfhack.println("streamPaths: Connected to DFPulse visualizer!")
 
     -- Perform initial map tile synchronization (Phase 5)
-    local synced_count = scan_and_stream_map(true)
-    dfhack.println("streamPaths: Synced " .. tostring(synced_count) .. " fortress map tiles to DFPulse.")
-    return true
+    local synced_count = scan_and_stream_map()
+    if synced_count then
+        dfhack.println("streamPaths: Synced " .. tostring(synced_count) .. " fortress map tiles to DFPulse.")
+    end
+    return client ~= nil
 end
 
 local function stream_paths()
@@ -173,8 +191,21 @@ local function stream_paths()
                 goal = 0
             end
 
-            -- Format: <I4 (u32 id), I2 (u16 x), I2 (u16 y), i2 (i16 z), I2 (u16 goal)
-            local ok, packed = pcall(string.pack, "<I4I2I2i2I2", v.id, v.pos.x, v.pos.y, v.pos.z, goal)
+            -- Real path destination (unit.path.dest; x = -30000 when unset) and
+            -- whether DF holds a computed step list toward it.
+            local dx, dy, dz, flags = 0, 0, 0, 0
+            local dest = v.path and v.path.dest
+            if dest and dest.x >= 0 then
+                dx, dy, dz = dest.x, dest.y, dest.z
+                flags = flags | 1 -- has_dest
+                if #v.path.path.x > 0 then
+                    flags = flags | 2 -- path_resolved
+                end
+            end
+
+            -- Format: <I4 id, I2 x, I2 y, i2 z, I2 goal_type, I2 dest_x, I2 dest_y, i2 dest_z, B flags, B reserved> (20 bytes)
+            local ok, packed = pcall(string.pack, "<I4I2I2i2I2I2I2i2BB",
+                v.id, v.pos.x, v.pos.y, v.pos.z, goal, dx, dy, dz, flags, 0)
             if ok then
                 table.insert(body_parts, packed)
             end
@@ -186,8 +217,10 @@ local function stream_paths()
         return
     end
 
-    -- Pack header: "DFPV" (4 bytes), unit_count (u16), reserved (u16)
-    local success, header = pcall(string.pack, "<c4I2I2", "DFPV", unit_count, 0)
+    -- Pack header: "DFPV" (4 bytes), unit_count (u16), reserved (u16),
+    -- then the absolute DF game tick (u32) that drives density decay.
+    local game_tick = df.global.cur_year * 403200 + df.global.cur_year_tick
+    local success, header = pcall(string.pack, "<c4I2I2I4", "DFPV", unit_count, 0, game_tick)
     if not success then
         dfhack.printerr("streamPaths: failed to pack header: " .. tostring(header))
         return
@@ -195,16 +228,7 @@ local function stream_paths()
 
     local payload = header .. table.concat(body_parts)
 
-    -- Send over socket
-    local send_ok, err = pcall(function()
-        client:send(payload)
-    end)
-    if not send_ok then
-        dfhack.printerr("streamPaths: failed to send payload: " .. tostring(err))
-        client:close()
-        client = nil
-        map_synced = false
-    end
+    send_or_disconnect(payload, "unit payload")
 end
 
 dfhack.onStateChange[GLOBAL_KEY] = function(sc)
@@ -238,8 +262,10 @@ if not dfhack_flags.enable then
                 dfhack.printerr("streamPaths: cannot sync map; DFPulse visualizer is not connected.")
                 return
             end
-            local count = scan_and_stream_map(true)
-            dfhack.println("streamPaths: Resynced " .. tostring(count) .. " fortress map tiles.")
+            local count = scan_and_stream_map()
+            if count then
+                dfhack.println("streamPaths: Resynced " .. tostring(count) .. " fortress map tiles.")
+            end
             return
         end
     else
@@ -260,9 +286,10 @@ end
 if dfhack_flags.enable_state then
     -- Stream positions every 3 ticks (~30ms for 30-33Hz tracking)
     repeatUtil.scheduleEvery(modId .. '_stream', 3, 'ticks', stream_paths)
-    -- Periodic incremental map resync every 300 ticks (~30 seconds)
+    -- Periodic full map resync every 300 ticks; a reset is required because
+    -- tiles that turned solid or open (channels, cave-ins) are never sent.
     repeatUtil.scheduleEvery(modId .. '_map', 300, 'ticks', function()
-        if client then scan_and_stream_map(false) end
+        if client then scan_and_stream_map() end
     end)
     enabled = true
     dfhack.println("streamPaths started. Streaming paths (3 ticks) and map sync (300 ticks) to 127.0.0.1:5005...")

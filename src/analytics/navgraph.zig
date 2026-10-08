@@ -53,15 +53,18 @@ test "TileKind.isWalkable: only solid is impassable" {
 
 pub const Neighbor = struct { voxel: Voxel, cost: f32 };
 
+/// Upper bound on edges per voxel: 4 horizontal + 2 stair + 4 ramp-up + 4 ramp-down.
+pub const max_neighbors = 14;
+
 fn allowsUp(k: TileKind) bool {
     return switch (k) {
-        .up_stair, .updown_stair, .ramp => true,
+        .up_stair, .updown_stair => true,
         else => false,
     };
 }
 fn allowsDown(k: TileKind) bool {
     return switch (k) {
-        .down_stair, .updown_stair, .ramp => true,
+        .down_stair, .updown_stair => true,
         else => false,
     };
 }
@@ -119,20 +122,38 @@ pub const NavGraph = struct {
         return self.tileAt(v).isWalkable();
     }
 
-    pub fn neighbors(self: *NavGraph, v: Voxel, buf: *[6]Neighbor) []Neighbor {
+    pub fn neighbors(self: *NavGraph, v: Voxel, buf: *[max_neighbors]Neighbor) []Neighbor {
         if (!self.isWalkable(v)) return buf[0..0];
         var n: usize = 0;
+        const here = self.tileAt(v);
 
         const dirs = [_][2]i32{ .{ 1, 0 }, .{ -1, 0 }, .{ 0, 1 }, .{ 0, -1 } };
         for (dirs) |d| {
-            const nv = Voxel{ .x = v.x + d[0], .y = v.y + d[1], .z = v.z };
-            if (self.isWalkable(nv)) {
-                buf[n] = .{ .voxel = nv, .cost = 1.0 };
+            const side = Voxel{ .x = v.x + d[0], .y = v.y + d[1], .z = v.z };
+            if (self.isWalkable(side)) {
+                buf[n] = .{ .voxel = side, .cost = 1.0 };
+                n += 1;
+            }
+
+            // Ramps (DF semantics): a ramp leads up onto the walkable tile that
+            // sits on top of an adjacent wall, one level higher.
+            if (here == .ramp and !self.isWalkable(side)) {
+                const landing = Voxel{ .x = side.x, .y = side.y, .z = v.z + 1 };
+                if (self.isWalkable(landing)) {
+                    buf[n] = .{ .voxel = landing, .cost = self.stair_penalty };
+                    n += 1;
+                }
+            }
+
+            // Reverse ramp edge: v is a landing above a wall, next to a ramp below.
+            const under = Voxel{ .x = v.x, .y = v.y, .z = v.z - 1 };
+            const ramp_below = Voxel{ .x = side.x, .y = side.y, .z = v.z - 1 };
+            if (self.tileAt(ramp_below) == .ramp and !self.isWalkable(under)) {
+                buf[n] = .{ .voxel = ramp_below, .cost = self.stair_penalty };
                 n += 1;
             }
         }
 
-        const here = self.tileAt(v);
         if (allowsUp(here)) {
             const up = Voxel{ .x = v.x, .y = v.y, .z = v.z + 1 };
             if (allowsDown(self.tileAt(up))) {
@@ -171,7 +192,7 @@ pub const NavGraph = struct {
             }
             try self.scratch_out.append(self.allocator, .{ .voxel = item.v, .dist = item.d });
 
-            var nbuf: [6]Neighbor = undefined;
+            var nbuf: [max_neighbors]Neighbor = undefined;
             const ns = self.neighbors(item.v, &nbuf);
             for (ns) |nb| {
                 const nd = item.d + nb.cost;
@@ -232,7 +253,7 @@ test "neighbors: 4-connected horizontal to walkable tiles only" {
     try g.setTile(.{ .x = 1, .y = 0, .z = 0 }, .floor); // walkable east
     // west/north/south left solid
 
-    var buf: [6]Neighbor = undefined;
+    var buf: [max_neighbors]Neighbor = undefined;
     const ns = g.neighbors(.{ .x = 0, .y = 0, .z = 0 }, &buf);
     try std.testing.expectEqual(@as(usize, 1), ns.len);
     try std.testing.expect(Voxel.eql(ns[0].voxel, .{ .x = 1, .y = 0, .z = 0 }));
@@ -246,7 +267,7 @@ test "neighbors: stacked updown_stairs connect vertically at stair_penalty" {
     try g.setTile(.{ .x = 0, .y = 0, .z = 0 }, .updown_stair);
     try g.setTile(.{ .x = 0, .y = 0, .z = 1 }, .updown_stair);
 
-    var buf: [6]Neighbor = undefined;
+    var buf: [max_neighbors]Neighbor = undefined;
     const ns = g.neighbors(.{ .x = 0, .y = 0, .z = 0 }, &buf);
     try std.testing.expectEqual(@as(usize, 1), ns.len);
     try std.testing.expect(Voxel.eql(ns[0].voxel, .{ .x = 0, .y = 0, .z = 1 }));
@@ -258,9 +279,43 @@ test "neighbors: a plain floor does not connect vertically" {
     defer g.deinit();
     try g.setTile(.{ .x = 0, .y = 0, .z = 1 }, .open);
     try g.setTile(.{ .x = 0, .y = 0, .z = 0 }, .open);
-    var buf: [6]Neighbor = undefined;
+    var buf: [max_neighbors]Neighbor = undefined;
     const ns = g.neighbors(.{ .x = 0, .y = 0, .z = 1 }, &buf);
     try std.testing.expectEqual(@as(usize, 0), ns.len);
+}
+
+test "neighbors: ramp leads onto the landing above an adjacent wall, both ways" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    g.stair_penalty = 2.0;
+    const ramp = Voxel{ .x = 0, .y = 0, .z = 0 };
+    const landing = Voxel{ .x = 1, .y = 0, .z = 1 }; // above solid (1,0,0)
+    try g.setTile(ramp, .ramp);
+    try g.setTile(landing, .floor);
+
+    var buf: [max_neighbors]Neighbor = undefined;
+    const up = g.neighbors(ramp, &buf);
+    try std.testing.expectEqual(@as(usize, 1), up.len);
+    try std.testing.expect(Voxel.eql(up[0].voxel, landing));
+    try std.testing.expectEqual(@as(f32, 2.0), up[0].cost);
+
+    const down = g.neighbors(landing, &buf);
+    try std.testing.expectEqual(@as(usize, 1), down.len);
+    try std.testing.expect(Voxel.eql(down[0].voxel, ramp));
+}
+
+test "neighbors: ramp does not climb over open floor or onto the tile straight above" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    try g.setTile(.{ .x = 0, .y = 0, .z = 0 }, .ramp);
+    try g.setTile(.{ .x = 1, .y = 0, .z = 0 }, .floor); // no wall beside the ramp
+    try g.setTile(.{ .x = 1, .y = 0, .z = 1 }, .floor);
+    try g.setTile(.{ .x = 0, .y = 0, .z = 1 }, .ramp); // stacked ramp: not a DF connection
+
+    var buf: [max_neighbors]Neighbor = undefined;
+    const ns = g.neighbors(.{ .x = 0, .y = 0, .z = 0 }, &buf);
+    try std.testing.expectEqual(@as(usize, 1), ns.len);
+    try std.testing.expect(Voxel.eql(ns[0].voxel, .{ .x = 1, .y = 0, .z = 0 }));
 }
 
 fn floorRow(g: *NavGraph, x0: i32, x1: i32) !void {

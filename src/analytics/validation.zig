@@ -245,3 +245,95 @@ test "VALIDATION 5 — Megafortress Scale: 210 citizens across 50 Z-levels with 
     try std.testing.expect(e.transit.count() < 2000);
     try std.testing.expect(e.dest.count() < 1000);
 }
+
+test "VALIDATION 6 — Moving Commute: walking paints transit along the route, dest only at the goal" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    try scn.fillRect(&g, 0, 0, 0, 20, 0, .floor); // corridor x=0..20
+
+    var e = Engine.init(std.testing.allocator, &g, .{});
+    defer e.deinit();
+
+    const goal = Voxel{ .x = 20, .y = 0, .z = 0 };
+    var t: i64 = 0;
+    // Walk one voxel per tick from x=0 to the goal, path resolved throughout.
+    while (t <= 20) : (t += 1) {
+        const a = [_]Agent{.{ .id = 1, .pos = .{ .x = @intCast(t), .y = 0, .z = 0 }, .goal = goal, .path_resolved = true }};
+        try e.tick(&a, t);
+    }
+    // Then work at the goal for a while (DF clears the step list on arrival).
+    const settled = [_]Agent{.{ .id = 1, .pos = goal, .goal = goal, .path_resolved = false }};
+    try scn.runTicks(&e, &settled, 100, t);
+
+    // Mid-route: transit only, a through-route by the §3.1 metric.
+    const mid = Voxel{ .x = 8, .y = 0, .z = 0 };
+    try std.testing.expect(e.transitAt(mid) > 0);
+    try std.testing.expectEqual(@as(f32, 0.0), e.destAt(mid));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), e.intentSpeed(mid), 1e-6);
+
+    // Goal: dominated by dest, a sink by the §3.1 metric.
+    try std.testing.expect(e.destAt(goal) > 0);
+    try std.testing.expect(e.intentSpeed(goal) < 0.05);
+
+    // Dest never reaches the start of the route.
+    try std.testing.expectEqual(@as(f32, 0.0), e.destAt(.{ .x = 0, .y = 0, .z = 0 }));
+}
+
+test "VALIDATION 7 — Moving Stair Climb: a climbing agent leaves one column, no bleed into sealed rooms" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    try scn.stairColumn(&g, 0, 0, 0, 9); // shaft z=0..9
+    // Rooms directly beside the shaft on every level, sealed by solid x=1.
+    var z: i32 = 0;
+    while (z <= 9) : (z += 1) try scn.fillRect(&g, z, 2, 0, 4, 0, .floor);
+
+    var e = Engine.init(std.testing.allocator, &g, .{});
+    defer e.deinit();
+
+    const top = Voxel{ .x = 0, .y = 0, .z = 9 };
+    var t: i64 = 0;
+    while (t <= 9) : (t += 1) {
+        const a = [_]Agent{.{ .id = 1, .pos = .{ .x = 0, .y = 0, .z = @intCast(t) }, .goal = top, .path_resolved = true }};
+        try e.tick(&a, t);
+    }
+
+    z = 0;
+    while (z <= 8) : (z += 1) {
+        try std.testing.expect(e.transitAt(.{ .x = 0, .y = 0, .z = z }) > 0); // column unbroken
+        var x: i32 = 2;
+        while (x <= 4) : (x += 1) {
+            const room = Voxel{ .x = x, .y = 0, .z = z };
+            try std.testing.expectEqual(@as(f32, 0.0), e.transitAt(room));
+            try std.testing.expectEqual(@as(f32, 0.0), e.destAt(room));
+        }
+    }
+}
+
+test "VALIDATION 8 — Ramp Ascent: density follows the ramp onto the landing, not through the wall" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    // z=0: corridor x=0..2 ending in a ramp at x=3; x=4 at z=0 is wall.
+    try scn.fillRect(&g, 0, 0, 0, 2, 0, .floor);
+    try g.setTile(.{ .x = 3, .y = 0, .z = 0 }, .ramp);
+    // z=1: landing corridor x=4..8 on top of the wall.
+    try scn.fillRect(&g, 1, 4, 0, 8, 0, .floor);
+
+    var e = Engine.init(std.testing.allocator, &g, .{});
+    defer e.deinit();
+
+    const goal = Voxel{ .x = 8, .y = 0, .z = 1 };
+    // Walk the lower corridor up to the ramp, but never step onto the landing.
+    var x: i32 = 0;
+    while (x <= 3) : (x += 1) {
+        const a = [_]Agent{.{ .id = 1, .pos = .{ .x = x, .y = 0, .z = 0 }, .goal = goal, .path_resolved = true }};
+        try e.tick(&a, x);
+    }
+
+    try std.testing.expectEqual(@as(u64, 0), e.dropped_observations);
+    // Kernel spread crossed the ramp edge (ramp -> landing costs stair_penalty 2,
+    // landing -> x=5 costs 1, total 3 < bandwidth 4) although nobody stood there.
+    try std.testing.expect(e.transitAt(.{ .x = 4, .y = 0, .z = 1 }) > 0);
+    try std.testing.expect(e.transitAt(.{ .x = 5, .y = 0, .z = 1 }) > 0);
+    // Network distance from the ramp to x=6 is 4: on the kernel boundary, so zero.
+    try std.testing.expectEqual(@as(f32, 0.0), e.transitAt(.{ .x = 6, .y = 0, .z = 1 }));
+}

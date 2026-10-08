@@ -131,6 +131,8 @@ test "tick: batch pruning runs on configured prune_interval" {
     try std.testing.expectEqual(@as(usize, 0), e.dest.count());
 }
 
+/// All tick quantities are in units of the `now` clock passed to `Engine.tick`
+/// (DF game ticks in the live app), so lambda is a per-tick decay rate.
 pub const Config = struct {
     lambda: f32 = 0.05,
     decay_interval: i64 = 1,
@@ -138,8 +140,41 @@ pub const Config = struct {
     stair_penalty: f32 = 2.0,
     arrival_threshold: f32 = 1,
     prune_eps: f32 = 1e-3,
-    prune_interval: i64 = 1, // Batch prune interval in decay cycles
+    prune_interval: i64 = 1,
 };
+
+test "tick: a clock that jumps backwards re-anchors decay instead of stalling it" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    try g.setTile(.{ .x = 0, .y = 0, .z = 0 }, .open);
+    var e = Engine.init(std.testing.allocator, &g, .{ .lambda = 0.5 });
+    defer e.deinit();
+    const here = Voxel{ .x = 0, .y = 0, .z = 0 };
+    const agents = [_]Agent{.{ .id = 1, .pos = here, .goal = null, .path_resolved = false }};
+
+    try e.tick(&agents, 1000);
+    try e.tick(&[_]Agent{}, 10); // older save loaded: clock restarts lower
+    const before = e.destAt(here);
+    try e.tick(&[_]Agent{}, 20);
+    try std.testing.expect(e.destAt(here) < before * 0.01);
+}
+
+test "intentSpeed: 1 on pure transit, 0 on pure sink, 0 where nothing happened" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    var x: i32 = 0;
+    while (x <= 20) : (x += 1) try g.setTile(.{ .x = x, .y = 0, .z = 0 }, .open);
+    var e = Engine.init(std.testing.allocator, &g, .{ .bandwidth = 2 });
+    defer e.deinit();
+    const agents = [_]Agent{
+        .{ .id = 1, .pos = .{ .x = 0, .y = 0, .z = 0 }, .goal = .{ .x = 20, .y = 0, .z = 0 }, .path_resolved = true },
+        .{ .id = 2, .pos = .{ .x = 15, .y = 0, .z = 0 }, .goal = null, .path_resolved = false },
+    };
+    try e.tick(&agents, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), e.intentSpeed(.{ .x = 0, .y = 0, .z = 0 }), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), e.intentSpeed(.{ .x = 15, .y = 0, .z = 0 }), 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), e.intentSpeed(.{ .x = 8, .y = 0, .z = 0 }));
+}
 
 fn cmpAgentId(_: void, a: Agent, b: Agent) bool {
     return a.id < b.id;
@@ -193,6 +228,18 @@ pub const Engine = struct {
         return self.dest.get(v);
     }
 
+    /// research §3.1 divergence metric: kernel-weighted, time-decayed mean intent
+    /// speed of agents at `v`. Transit agents carry ||u|| = 1, settled agents 0,
+    /// so the mean is D_transit / (D_transit + D_dest): ~1 on through-routes,
+    /// -> 0 at sinks. Averaging the norms (not the vectors) keeps two-way
+    /// corridors at ~1 instead of cancelling opposing traffic to 0.
+    pub fn intentSpeed(self: *Engine, v: Voxel) f32 {
+        const t = self.transit.get(v);
+        const total = t + self.dest.get(v);
+        if (total <= 0) return 0;
+        return t / total;
+    }
+
     pub fn setLambda(self: *Engine, lambda: f32) void {
         self.cfg.lambda = lambda;
     }
@@ -212,13 +259,14 @@ pub const Engine = struct {
 
     pub fn tick(self: *Engine, obs: []const Agent, now: i64) !void {
         // --- Decay phase (research §2.2) ---
-        if (!self.has_decayed) {
+        if (!self.has_decayed or now < self.last_decay_tick) {
+            // First tick, or the clock went backwards (e.g. an older save was
+            // loaded): re-anchor so decay resumes instead of stalling.
             self.last_decay_tick = now;
             self.last_prune_tick = now;
             self.has_decayed = true;
         } else if (now - self.last_decay_tick >= self.cfg.decay_interval) {
-            var elapsed = now - self.last_decay_tick;
-            if (elapsed < 0) elapsed = 0; // non-monotonic guard
+            const elapsed = now - self.last_decay_tick;
             const factor = std.math.exp(-self.cfg.lambda * @as(f32, @floatFromInt(elapsed)));
             self.transit.decay(factor);
             self.dest.decay(factor);
