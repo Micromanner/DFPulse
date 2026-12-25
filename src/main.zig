@@ -282,7 +282,7 @@ const AppState = struct {
                 .bandwidth = 3.0,
                 .stair_penalty = 2.0,
                 .arrival_threshold = 1.0,
-                .prune_eps = 0.02,
+                .prune_eps = 0.06,
             }),
             .mutex = .{},
             .heatmap_mode = .combined,
@@ -291,7 +291,7 @@ const AppState = struct {
             .projection_mode = .perspective,
             .active_z = 0,
             .auto_track_z = true,
-            .transfer_kappa = 1.5,
+            .transfer_kappa = 0.5,
             .show_trails = true,
             .z_spacing = 6.0,
             .camera_auto_center = true,
@@ -547,7 +547,7 @@ fn handleClient(socket: Socket, state: *AppState) !void {
                 try state.agent_batch.append(state.allocator, agent);
             }
 
-            // Decay runs on DF game time, so lambda is independent of the stream rate.
+            // Decay and accumulation run on DF game time, so density is independent of the stream rate.
             try state.engine.tick(state.agent_batch.items, game_tick);
         } else {
             // --- FORTRESS MAP GEOMETRY TILES (DFPM) ---

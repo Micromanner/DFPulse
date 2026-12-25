@@ -21,32 +21,60 @@ function isEnabled()
     return enabled
 end
 
--- Map DFHack tiletype to DFPulse TileKind:
--- 0: solid, 1: floor, 3: up_stair, 4: down_stair, 5: updown_stair, 6: ramp
--- Open space (EMPTY, RAMP_TOP) is air, not standable ground, so it stays solid (0).
-local function tiletype_to_kind(tt)
-    if not tt then return 0 end
-    local shape = df.tiletype.attrs[tt].shape
-    if shape == df.tiletype_shape.FLOOR or
-       shape == df.tiletype_shape.BOULDER or
-       shape == df.tiletype_shape.PEBBLES or
-       shape == df.tiletype_shape.BROOK_TOP or
-       shape == df.tiletype_shape.SAPLING or
-       shape == df.tiletype_shape.SHRUB or
-       shape == df.tiletype_shape.BRANCH or
-       shape == df.tiletype_shape.TRUNK_BRANCH then
-        return 1 -- floor
-    elseif shape == df.tiletype_shape.STAIR_UP then
-        return 3 -- up_stair
-    elseif shape == df.tiletype_shape.STAIR_DOWN then
-        return 4 -- down_stair
-    elseif shape == df.tiletype_shape.STAIR_UPDOWN then
-        return 5 -- updown_stair
-    elseif shape == df.tiletype_shape.RAMP then
-        return 6 -- ramp
-    else
-        return 0 -- solid
+local SHAPE = df.tiletype_shape
+local OCC = df.tile_building_occ
+
+local function shape_at(x, y, z)
+    local tt = dfhack.maps.getTileType(x, y, z)
+    return tt and df.tiletype.attrs[tt].shape
+end
+
+-- Whether a building (closed bridge, forbidden hatch, ...) seals the tile's
+-- floor, so nothing can pass between it and the tile below.
+local function is_floor_sealed(x, y, z)
+    local block = dfhack.maps.getTileBlock(x, y, z)
+    if not block then return true end
+    local occ = block.occupancy[x % 16][y % 16].building
+    return occ == OCC.Obstacle or occ == OCC.Floored or occ == OCC.Impassable
+end
+
+-- A ramp can only be climbed with an open ramp top and a wall next to it.
+local function is_ramp_usable(x, y, z)
+    if shape_at(x, y, z + 1) ~= SHAPE.RAMP_TOP or is_floor_sealed(x, y, z + 1) then
+        return false
     end
+    for dx = -1, 1 do
+        for dy = -1, 1 do
+            if shape_at(x + dx, y + dy, z) == SHAPE.WALL then return true end
+        end
+    end
+    return false
+end
+
+-- Map a tile to DFPulse TileKind, following DFHack's Maps::canStepBetween:
+-- 0: solid, 1: floor, 3: up_stair, 4: down_stair, 5: updown_stair, 6: usable ramp
+-- block.walkable is DF's own pathfinding cache, so locked doors, walls and
+-- other impassable buildings are already 0 there.
+local function tile_kind(block, lx, ly)
+    if block.walkable[lx][ly] == 0 or block.designation[lx][ly].flow_size >= 4 then
+        return 0
+    end
+    local x, y, z = block.map_pos.x + lx, block.map_pos.y + ly, block.map_pos.z
+    local shape = df.tiletype.attrs[block.tiletype[lx][ly]].shape
+    if shape == SHAPE.EMPTY or shape == SHAPE.RAMP_TOP then
+        -- Air is only standable on a bridge or hatch cover.
+        local occ = block.occupancy[lx][ly].building
+        return (occ == OCC.Floored or occ == OCC.Dynamic) and 1 or 0
+    elseif shape == SHAPE.STAIR_UP then
+        return 3
+    elseif shape == SHAPE.STAIR_DOWN then
+        return is_floor_sealed(x, y, z) and 1 or 4
+    elseif shape == SHAPE.STAIR_UPDOWN then
+        return is_floor_sealed(x, y, z) and 3 or 5
+    elseif shape == SHAPE.RAMP then
+        return is_ramp_usable(x, y, z) and 6 or 1
+    end
+    return 1
 end
 
 -- Sends a whole payload or drops the connection. DFHack's client:send()
@@ -98,8 +126,7 @@ local function scan_and_stream_map()
                     for ly = 0, 15 do
                         local des = block.designation[lx][ly]
                         if not des.hidden then
-                            local tt = block.tiletype[lx][ly]
-                            local kind = tiletype_to_kind(tt)
+                            local kind = tile_kind(block, lx, ly)
                             if kind ~= 0 then
                                 local tx = bx + lx
                                 local ty = by + ly

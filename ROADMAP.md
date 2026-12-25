@@ -27,7 +27,7 @@ flowchart TD
 ---
 
 ## Phase 2: Theoretical Analytics Core `[COMPLETED]`
-- [x] **Network Discretization (`NavGraph`)**: Bounded Chebyshev distance with stair/ramp penalties to eliminate cross-floor bleeding (`research.md §1`).
+- [x] **Network Discretization (`NavGraph`)**: Bounded Dijkstra network distance over DF's 8-directional movement with stair/ramp penalties to eliminate cross-floor bleeding (`research.md §1`).
 - [x] **3D-KDE Buffer (`DensityField`)**: Time-decayed Epanechnikov kernel running in $O(1)$ relative to history (`research.md §2`).
 - [x] **Hotspot vs Sink Attribution (`Attribution`)**: Disentangling high-traffic hallways ($M_{transit}$) from destination tasks/meeting halls ($M_{dest}$) (`research.md §3`).
 - [x] **Academic Validation (`validation.zig`)**: Test suite confirming Idle convergence, Parallel Floor separation, and Staircase columns (`research.md §5`).

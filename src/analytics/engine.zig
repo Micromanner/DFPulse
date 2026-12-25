@@ -141,7 +141,76 @@ pub const Config = struct {
     arrival_threshold: f32 = 1,
     prune_eps: f32 = 1e-3,
     prune_interval: i64 = 1,
+    /// Longest stretch of ticks one observation may stand for. Longer gaps
+    /// (reconnects) say nothing about where the agent was meanwhile.
+    max_observation_gap: i64 = 10,
 };
+
+/// Weight of an observation standing for the last `ticks` ticks: the sum of
+/// e^(-lambda * age) over them, i.e. what per-tick sampling would have left.
+/// Keeps density independent of the stream rate.
+fn observationWeight(lambda: f32, ticks: i64) f32 {
+    const n: f32 = @floatFromInt(ticks);
+    if (lambda <= 0) return n;
+    return std.math.expm1(-lambda * n) / std.math.expm1(-lambda);
+}
+
+test "observationWeight: 1 for a single tick, tick count without decay" {
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), observationWeight(0.05, 1), 1e-6);
+    try std.testing.expectEqual(@as(f32, 3.0), observationWeight(0, 3));
+    const expected = 1.0 + @exp(@as(f32, -0.05)) + @exp(@as(f32, -0.10));
+    try std.testing.expectApproxEqAbs(expected, observationWeight(0.05, 3), 1e-5);
+}
+
+test "tick: density does not depend on the sampling rate" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    const here = Voxel{ .x = 0, .y = 0, .z = 0 };
+    try g.setTile(here, .floor);
+    const agents = [_]Agent{.{ .id = 1, .pos = here, .goal = null, .path_resolved = false }};
+
+    var density: [3]f32 = undefined;
+    for ([_]i64{ 1, 3, 6 }, 0..) |step, i| {
+        var e = Engine.init(std.testing.allocator, &g, .{ .lambda = 0.013 });
+        defer e.deinit();
+        var t: i64 = 0;
+        while (t <= 300) : (t += step) try e.tick(&agents, t);
+        density[i] = e.destAt(here);
+    }
+    try std.testing.expectApproxEqRel(density[0], density[1], 1e-3);
+    try std.testing.expectApproxEqRel(density[0], density[2], 1e-3);
+}
+
+test "tick: resending a tick adds nothing; a long gap is capped" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    const here = Voxel{ .x = 0, .y = 0, .z = 0 };
+    try g.setTile(here, .floor);
+    var e = Engine.init(std.testing.allocator, &g, .{ .lambda = 0, .max_observation_gap = 10 });
+    defer e.deinit();
+    const agents = [_]Agent{.{ .id = 1, .pos = here, .goal = null, .path_resolved = false }};
+
+    try e.tick(&agents, 0);
+    try e.tick(&agents, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), e.destAt(here), 1e-6);
+    try e.tick(&agents, 5000);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75 * 11), e.destAt(here), 1e-4);
+}
+
+test "tick: a blocked agent is counted but adds no density" {
+    var g = NavGraph.init(std.testing.allocator);
+    defer g.deinit();
+    const here = Voxel{ .x = 0, .y = 0, .z = 0 };
+    try g.setTile(here, .floor);
+    var e = Engine.init(std.testing.allocator, &g, .{});
+    defer e.deinit();
+    const agents = [_]Agent{.{ .id = 1, .pos = here, .goal = .{ .x = 9, .y = 0, .z = 0 }, .path_resolved = false }};
+
+    try e.tick(&agents, 0);
+    try std.testing.expectEqual(@as(u64, 1), e.blocked_observations);
+    try std.testing.expectEqual(@as(f32, 0.0), e.destAt(here));
+    try std.testing.expectEqual(@as(f32, 0.0), e.transitAt(here));
+}
 
 test "tick: a clock that jumps backwards re-anchors decay instead of stalling it" {
     var g = NavGraph.init(std.testing.allocator);
@@ -188,8 +257,12 @@ pub const Engine = struct {
     cfg: Config,
     last_decay_tick: i64 = 0,
     last_prune_tick: i64 = 0,
+    last_observation_tick: i64 = 0,
     has_decayed: bool = false,
+    /// Agents standing on a tile the graph does not know as walkable.
     dropped_observations: u64 = 0,
+    /// Agents with a destination but no path to it: neither transit nor sink.
+    blocked_observations: u64 = 0,
     dedup: std.AutoHashMap(u32, Agent),
     agent_list: std.ArrayList(Agent) = .empty,
 
@@ -257,7 +330,23 @@ pub const Engine = struct {
         try self.dest.prune(self.cfg.prune_eps);
     }
 
+    fn decayTo(self: *Engine, now: i64) !void {
+        const elapsed = now - self.last_decay_tick;
+        const factor = std.math.exp(-self.cfg.lambda * @as(f32, @floatFromInt(elapsed)));
+        self.transit.decay(factor);
+        self.dest.decay(factor);
+        self.last_decay_tick = now;
+
+        // Batch pruning: run prune pass at configured interval (Phase 5 Fort Scale)
+        if (now - self.last_prune_tick >= self.cfg.prune_interval) {
+            try self.transit.prune(self.cfg.prune_eps);
+            try self.dest.prune(self.cfg.prune_eps);
+            self.last_prune_tick = now;
+        }
+    }
+
     pub fn tick(self: *Engine, obs: []const Agent, now: i64) !void {
+        var observed_ticks: i64 = 1;
         // --- Decay phase (research §2.2) ---
         if (!self.has_decayed or now < self.last_decay_tick) {
             // First tick, or the clock went backwards (e.g. an older save was
@@ -265,20 +354,13 @@ pub const Engine = struct {
             self.last_decay_tick = now;
             self.last_prune_tick = now;
             self.has_decayed = true;
-        } else if (now - self.last_decay_tick >= self.cfg.decay_interval) {
-            const elapsed = now - self.last_decay_tick;
-            const factor = std.math.exp(-self.cfg.lambda * @as(f32, @floatFromInt(elapsed)));
-            self.transit.decay(factor);
-            self.dest.decay(factor);
-            self.last_decay_tick = now;
-
-            // Batch pruning: run prune pass at configured interval (Phase 5 Fort Scale)
-            if (now - self.last_prune_tick >= self.cfg.prune_interval) {
-                try self.transit.prune(self.cfg.prune_eps);
-                try self.dest.prune(self.cfg.prune_eps);
-                self.last_prune_tick = now;
-            }
+        } else {
+            observed_ticks = std.math.clamp(now - self.last_observation_tick, 0, self.cfg.max_observation_gap);
+            if (now - self.last_decay_tick >= self.cfg.decay_interval) try self.decayTo(now);
         }
+        self.last_observation_tick = now;
+        if (observed_ticks == 0) return; // this tick is already accounted for
+        const weight = observationWeight(self.cfg.lambda, observed_ticks);
 
         // --- Dedupe by id (last wins), then sort by id ---
         self.dedup.clearRetainingCapacity();
@@ -298,12 +380,16 @@ pub const Engine = struct {
             const motion = try at.route(self.graph, self.allocator, a, self.cfg.arrival_threshold);
             const field = switch (motion) {
                 .transit => &self.transit,
-                .sink, .blocked => &self.dest,
+                .sink => &self.dest,
+                .blocked => {
+                    self.blocked_observations += 1;
+                    continue;
+                },
             };
             const vds = try self.graph.collectWithinRadiusBuf(a.pos, self.cfg.bandwidth);
             for (vds) |vd| {
                 const w = dn.epanechnikov(vd.dist / self.cfg.bandwidth);
-                if (w > 0) try field.accumulate(vd.voxel, w);
+                if (w > 0) try field.accumulate(vd.voxel, w * weight);
             }
         }
     }

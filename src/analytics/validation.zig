@@ -49,8 +49,12 @@ test "VALIDATION 3 — Unreachable Starvation: sealed seed shows zero dest" {
     const seed = Voxel{ .x = 6, .y = 0, .z = 0 };
     try std.testing.expectEqual(@as(f32, 0.0), e.destAt(seed));
     try std.testing.expectEqual(@as(f32, 0.0), e.transitAt(seed));
-    // Sanity: the unit DID accrue dest where it actually stands.
-    try std.testing.expect(e.destAt(.{ .x = 3, .y = 0, .z = 0 }) > 0);
+    // Being stuck is not arriving: no density where the unit stands either, but
+    // every observation was seen (the zeros above are not vacuous).
+    const stand = Voxel{ .x = 3, .y = 0, .z = 0 };
+    try std.testing.expectEqual(@as(f32, 0.0), e.destAt(stand));
+    try std.testing.expectEqual(@as(f32, 0.0), e.transitAt(stand));
+    try std.testing.expectEqual(@as(u64, 100), e.blocked_observations);
 }
 
 test "VALIDATION 4 — Spiral Staircase: shaft is one high-transit column above floor noise" {
